@@ -61,7 +61,7 @@ initializeApp({
 });
 
 const SESSION_DB_PATH =
-  process.env.WHATSAPP_SESSION_PATH || 'tikram_whatsapp_session_v2';
+  process.env.WHATSAPP_SESSION_PATH || 'tikram_whatsapp_session_v3';
 
 let waSock;
 let isWhatsAppReady = false;
