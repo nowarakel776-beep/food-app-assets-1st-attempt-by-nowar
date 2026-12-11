@@ -22,9 +22,11 @@ const requiredFirebaseEnv = [
   'FIREBASE_CLIENT_EMAIL',
   'FIREBASE_PRIVATE_KEY',
 ];
+
 const missingFirebaseEnv = requiredFirebaseEnv.filter(
   (name) => !process.env[name]
 );
+
 if (missingFirebaseEnv.length) {
   throw new Error(
     `Missing required Firebase environment variables: ${missingFirebaseEnv.join(', ')}`
@@ -32,6 +34,7 @@ if (missingFirebaseEnv.length) {
 }
 
 let qrcodePng = null;
+
 try {
   qrcodePng = require('qrcode');
 } catch (_) {
@@ -39,10 +42,11 @@ try {
 }
 
 const app = express();
+
 app.use(express.json({ limit: '1mb' }));
 app.use(cors());
 
-// Initialize Firebase Admin using environment variables & Realtime Database URL
+// Initialize Firebase Admin
 initializeApp({
   credential: cert({
     projectId: process.env.FIREBASE_PROJECT_ID,
@@ -64,60 +68,79 @@ let isWhatsAppReady = false;
 let isConnecting = false;
 let latestQrString = null;
 
-// Helper to clean and normalize phone numbers (supports 09xxxxxxxx and +963xxxxxxxxx)
+// Normalize phone numbers
 const cleanPhoneNumber = (phone) => {
   const digits = String(phone ?? '').replace(/[^0-9]/g, '');
+
   if (/^09\d{8}$/.test(digits)) {
     return `963${digits.slice(1)}`;
   }
+
   return digits;
 };
 
-// Firebase RTDB forbids '.', '#', '$', '[', ']' in object keys.
-// Encode EVERY nested key reversibly before storing Baileys Signal state.
+// Encode Firebase database path keys
 const encodePathKey = (key) =>
   `p_${Buffer.from(String(key ?? ''), 'utf8').toString('base64url')}`;
 
+// Encode all nested Baileys keys
 function encodeFirebaseKeys(value) {
-  if (Array.isArray(value)) return value.map(encodeFirebaseKeys);
+  if (Array.isArray(value)) {
+    return value.map(encodeFirebaseKeys);
+  }
+
   if (value !== null && typeof value === 'object') {
     const result = {};
+
     for (const [key, nestedValue] of Object.entries(value)) {
-      // Prefix makes encoded keys unambiguous and Firebase-safe.
       const encodedKey = `k_${Buffer.from(key, 'utf8').toString('base64url')}`;
       result[encodedKey] = encodeFirebaseKeys(nestedValue);
     }
+
     return result;
   }
+
   return value;
 }
 
+// Decode all nested Baileys keys
 function decodeFirebaseKeys(value) {
-  if (Array.isArray(value)) return value.map(decodeFirebaseKeys);
+  if (Array.isArray(value)) {
+    return value.map(decodeFirebaseKeys);
+  }
+
   if (value !== null && typeof value === 'object') {
     const result = {};
+
     for (const [key, nestedValue] of Object.entries(value)) {
       if (!key.startsWith('k_')) {
         throw new Error(
           'Legacy WhatsApp session format detected. Delete the old WhatsApp session node in Firebase and scan a new QR code.'
         );
       }
+
       const encoded = key.slice(2);
       const decodedKey = Buffer.from(encoded, 'base64url').toString('utf8');
-      // Reject malformed/non-canonical encodings rather than silently corrupting state.
-      if (Buffer.from(decodedKey, 'utf8').toString('base64url') !== encoded) {
+
+      if (
+        Buffer.from(decodedKey, 'utf8').toString('base64url') !== encoded
+      ) {
         throw new Error('Invalid encoded WhatsApp session key in Firebase.');
       }
+
       result[decodedKey] = decodeFirebaseKeys(nestedValue);
     }
+
     return result;
   }
+
   return value;
 }
 
 // ==========================================
-// --- FIREBASE AUTH STATE ADAPTER FOR BAILEYS ---
+// FIREBASE AUTH STATE ADAPTER FOR BAILEYS
 // ==========================================
+
 async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
   const db = getDatabase();
   const ref = db.ref(dbPath);
@@ -132,6 +155,7 @@ async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
     const serializedCreds = JSON.parse(
       JSON.stringify(creds, BufferJSON.replacer)
     );
+
     await ref.child('creds').set(serializedCreds);
   };
 
@@ -141,19 +165,25 @@ async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
       keys: {
         get: async (type, ids) => {
           const safeCategory = encodePathKey(type);
+
           const dataSnap = await ref
             .child('keys')
             .child(safeCategory)
             .once('value');
+
           const allKeys = dataSnap.val() || {};
           const result = {};
 
           for (const id of ids) {
             const safeId = encodePathKey(id);
             const storedValue = allKeys[safeId];
-            if (storedValue === undefined || storedValue === null) continue;
+
+            if (storedValue === undefined || storedValue === null) {
+              continue;
+            }
 
             const decodedValue = decodeFirebaseKeys(storedValue);
+
             const restoredValue = JSON.parse(
               JSON.stringify(decodedValue),
               BufferJSON.reviver
@@ -164,6 +194,7 @@ async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
                 ? proto.Message.AppStateSyncKeyData.fromObject(restoredValue)
                 : restoredValue;
           }
+
           return result;
         },
 
@@ -175,8 +206,8 @@ async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
 
             for (const id of Object.keys(data[category] || {})) {
               const safeId = encodePathKey(id);
-
               const value = data[category][id];
+
               const keyRef = ref
                 .child('keys')
                 .child(safeCategory)
@@ -188,7 +219,10 @@ async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
                 const serialized = JSON.parse(
                   JSON.stringify(value, BufferJSON.replacer)
                 );
-                tasks.push(keyRef.set(encodeFirebaseKeys(serialized)));
+
+                tasks.push(
+                  keyRef.set(encodeFirebaseKeys(serialized))
+                );
               }
             }
           }
@@ -197,13 +231,15 @@ async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
         },
       },
     },
+
     saveCreds,
   };
 }
 
 // ==========================================
-// --- KEEP-ALIVE, STATUS & QR ENDPOINTS ---
+// KEEP-ALIVE, STATUS & QR ENDPOINTS
 // ==========================================
+
 app.get('/', (req, res) => {
   res.status(200).json({
     status: 'online',
@@ -221,6 +257,7 @@ app.get('/qr', async (req, res) => {
       .status(200)
       .send('<h2>WhatsApp is already connected and ready.</h2>');
   }
+
   if (!latestQrString) {
     return res
       .status(404)
@@ -228,15 +265,20 @@ app.get('/qr', async (req, res) => {
         '<h2>No active QR code right now. Check server logs or wait for Baileys to emit a new QR.</h2>'
       );
   }
+
   if (qrcodePng) {
     try {
-      const pngBuffer = await qrcodePng.toBuffer(latestQrString, { width: 320 });
+      const pngBuffer = await qrcodePng.toBuffer(latestQrString, {
+        width: 320,
+      });
+
       res.setHeader('Content-Type', 'image/png');
       return res.send(pngBuffer);
     } catch (err) {
       return res.status(500).send(`Error rendering QR image: ${err.message}`);
     }
   }
+
   return res.status(200).json({
     message:
       'Install "qrcode" npm package to view PNG, or scan ASCII QR in logs.',
@@ -244,15 +286,24 @@ app.get('/qr', async (req, res) => {
   });
 });
 
-// Initialize Baileys WhatsApp Connection with QR + Firebase RTDB Persistence
+// ==========================================
+// WHATSAPP CONNECTION
+// ==========================================
+
 async function connectToWhatsApp() {
-  if (isConnecting || (waSock && isWhatsAppReady)) return;
+  if (isConnecting || (waSock && isWhatsAppReady)) {
+    return;
+  }
+
   isConnecting = true;
   isWhatsAppReady = false;
 
   try {
-    const { state, saveCreds } = await useFirebaseAuthState(SESSION_DB_PATH);
+    const { state, saveCreds } =
+      await useFirebaseAuthState(SESSION_DB_PATH);
+
     const { version, isLatest } = await fetchLatestBaileysVersion();
+
     console.log(
       `Using WA Web version: ${version.join('.')} (isLatest: ${isLatest})`
     );
@@ -264,7 +315,6 @@ async function connectToWhatsApp() {
       markOnlineOnConnect: false,
       browser: Browsers.ubuntu('Firefox'),
       syncFullHistory: false,
-      // Avoid downloading the full message history during deployment/reconnect.
     });
 
     waSock = socket;
@@ -274,7 +324,11 @@ async function connectToWhatsApp() {
 
       if (qr) {
         latestQrString = qr;
-        console.log('\n📱 Scan this QR with WhatsApp Business > Linked devices:');
+
+        console.log(
+          '\n📱 Scan this QR with WhatsApp Business > Linked devices:'
+        );
+
         qrcodeTerminal.generate(qr, { small: true });
       }
 
@@ -290,7 +344,9 @@ async function connectToWhatsApp() {
             ? lastDisconnect.error.output?.statusCode
             : lastDisconnect?.error?.output?.statusCode;
 
-        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+        const shouldReconnect =
+          statusCode !== DisconnectReason.loggedOut;
+
         console.log(
           `WhatsApp connection closed (code: ${statusCode ?? 'unknown'}), reconnecting: ${shouldReconnect}`
         );
@@ -310,6 +366,7 @@ async function connectToWhatsApp() {
           }, delayMs);
         } else {
           latestQrString = null;
+
           console.error(
             `WhatsApp logged out. Delete "${SESSION_DB_PATH}" in Firebase RTDB and restart to pair again.`
           );
@@ -318,6 +375,7 @@ async function connectToWhatsApp() {
         latestQrString = null;
         isConnecting = false;
         isWhatsAppReady = true;
+
         console.log(
           `✅ WhatsApp connected. Session stored at "${SESSION_DB_PATH}".`
         );
@@ -331,7 +389,9 @@ async function connectToWhatsApp() {
     });
 
     socket.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify') return;
+      if (type !== 'notify') {
+        return;
+      }
 
       for (const incomingMsg of messages || []) {
         if (!incomingMsg?.key?.fromMe && incomingMsg?.message) {
@@ -344,7 +404,10 @@ async function connectToWhatsApp() {
               { quoted: incomingMsg }
             );
           } catch (err) {
-            console.error('Could not send automated WhatsApp reply:', err);
+            console.error(
+              'Could not send automated WhatsApp reply:',
+              err
+            );
           }
         }
       }
@@ -353,29 +416,38 @@ async function connectToWhatsApp() {
     isConnecting = false;
     waSock = null;
     isWhatsAppReady = false;
+
     console.error('Error initializing WhatsApp socket:', err);
+
     setTimeout(() => {
       connectToWhatsApp().catch((retryErr) =>
         console.error('WhatsApp initialization retry failed:', retryErr)
       );
     }, 10000);
   }
+}
+
 // ==========================================
-// --- WHATSAPP OTP & AUTHENTICATION ROUTES ---
+// WHATSAPP OTP & AUTHENTICATION ROUTES
 // ==========================================
 
-// 1. Send OTP Route
+// Send OTP
 app.post('/api/auth/send-otp', async (req, res) => {
   try {
     const { phoneNumber } = req.body || {};
+
     if (!phoneNumber) {
-      return res.status(400).json({ error: 'Phone number is required' });
+      return res.status(400).json({
+        error: 'Phone number is required',
+      });
     }
 
     const cleanNumber = cleanPhoneNumber(phoneNumber);
+
     if (!/^\d{8,15}$/.test(cleanNumber)) {
       return res.status(400).json({
-        error: 'Invalid phone number. Use international format, for example +9639xxxxxxxx.',
+        error:
+          'Invalid phone number. Use international format, for example +9639xxxxxxxx.',
       });
     }
 
@@ -391,25 +463,25 @@ app.post('/api/auth/send-otp', async (req, res) => {
       const blacklistSnap = await rtdb
         .ref(`blacklisted_phones/${cleanNumber}`)
         .once('value');
+
       if (blacklistSnap.exists()) {
         return res.status(403).json({
           error: 'This phone number has been suspended.',
         });
       }
     } catch (ruleErr) {
-      // Do not bypass a failed blacklist lookup: it is a security check.
       console.error('Blacklist lookup failed:', ruleErr);
+
       return res.status(503).json({
         error: 'Unable to validate this phone number right now.',
       });
     }
 
-    // Cryptographically secure six-digit OTP.
     const otpCode = crypto.randomInt(100000, 1000000).toString();
     const expiresAt = Date.now() + 3 * 60 * 1000;
+
     const otpRef = rtdb.ref(`phone_otps/${cleanNumber}`);
 
-    // Persist first; remove it again if WhatsApp delivery fails.
     await otpRef.set({
       code: otpCode,
       expiresAt,
@@ -418,14 +490,20 @@ app.post('/api/auth/send-otp', async (req, res) => {
     });
 
     try {
-      await waSock.sendMessage(`${cleanNumber}@s.whatsapp.net`, {
-        text: `Your verification code is: *${otpCode}*\n\nValid for 3 minutes. Do not share this code with anyone.`,
-      });
+      await waSock.sendMessage(
+        `${cleanNumber}@s.whatsapp.net`,
+        {
+          text: `Your verification code is: *${otpCode}*\n\nValid for 3 minutes. Do not share this code with anyone.`,
+        }
+      );
     } catch (sendError) {
       await otpRef.remove().catch(() => {});
+
       console.error('WhatsApp OTP delivery failed:', sendError);
+
       return res.status(502).json({
-        error: 'WhatsApp could not deliver the verification code. Check the number and try again.',
+        error:
+          'WhatsApp could not deliver the verification code. Check the number and try again.',
       });
     }
 
@@ -435,14 +513,18 @@ app.post('/api/auth/send-otp', async (req, res) => {
     });
   } catch (error) {
     console.error('Error sending OTP:', error);
-    return res.status(500).json({ error: 'Unable to send verification code.' });
+
+    return res.status(500).json({
+      error: 'Unable to send verification code.',
+    });
   }
 });
 
-// 2. Verify OTP & Issue Firebase Custom Token
+// Verify OTP and issue Firebase custom token
 app.post('/api/auth/verify-otp', async (req, res) => {
   try {
     const { phoneNumber, code } = req.body || {};
+
     if (!phoneNumber || code === undefined || code === null) {
       return res.status(400).json({
         error: 'Phone number and code are required',
@@ -452,27 +534,34 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     const cleanNumber = cleanPhoneNumber(phoneNumber);
     const submittedCode = String(code).trim();
 
-    if (!/^\d{8,15}$/.test(cleanNumber) || !/^\d{6}$/.test(submittedCode)) {
-      return res.status(400).json({ error: 'Invalid phone number or code.' });
+    if (
+      !/^\d{8,15}$/.test(cleanNumber) ||
+      !/^\d{6}$/.test(submittedCode)
+    ) {
+      return res.status(400).json({
+        error: 'Invalid phone number or code.',
+      });
     }
 
     const formattedPhone = `+${cleanNumber}`;
+
     const otpRef = getDatabase().ref(`phone_otps/${cleanNumber}`);
 
-    // Transaction atomically consumes a valid OTP and limits guessing attempts.
     let verificationResult = 'missing';
+
     const transaction = await otpRef.transaction((current) => {
       if (!current) {
         verificationResult = 'missing';
-        return; // abort
+        return;
       }
 
       if (Date.now() > Number(current.expiresAt || 0)) {
         verificationResult = 'expired';
-        return null; // delete expired code
+        return null;
       }
 
       const attempts = Number(current.attempts || 0);
+
       if (attempts >= 5) {
         verificationResult = 'locked';
         return null;
@@ -480,6 +569,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
 
       if (String(current.code) !== submittedCode) {
         verificationResult = 'invalid';
+
         return {
           ...current,
           attempts: attempts + 1,
@@ -487,21 +577,35 @@ app.post('/api/auth/verify-otp', async (req, res) => {
       }
 
       verificationResult = 'valid';
-      return null; // consume code exactly once
+      return null;
     });
 
-    if (!transaction.committed && verificationResult === 'missing') {
-      return res.status(400).json({ error: 'OTP expired or not requested.' });
-    }
-    if (verificationResult === 'expired') {
-      return res.status(400).json({ error: 'Verification code has expired.' });
-    }
-    if (verificationResult === 'locked') {
-      return res.status(429).json({
-        error: 'Too many incorrect attempts. Request a new verification code.',
+    if (
+      !transaction.committed &&
+      verificationResult === 'missing'
+    ) {
+      return res.status(400).json({
+        error: 'OTP expired or not requested.',
       });
     }
-    if (verificationResult === 'invalid' || !transaction.committed) {
+
+    if (verificationResult === 'expired') {
+      return res.status(400).json({
+        error: 'Verification code has expired.',
+      });
+    }
+
+    if (verificationResult === 'locked') {
+      return res.status(429).json({
+        error:
+          'Too many incorrect attempts. Request a new verification code.',
+      });
+    }
+
+    if (
+      verificationResult === 'invalid' ||
+      !transaction.committed
+    ) {
       return res.status(400).json({
         error: 'Invalid verification code.',
       });
@@ -513,8 +617,13 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     try {
       userRecord = await auth.getUserByPhoneNumber(formattedPhone);
     } catch (error) {
-      if (error.code !== 'auth/user-not-found') throw error;
-      userRecord = await auth.createUser({ phoneNumber: formattedPhone });
+      if (error.code !== 'auth/user-not-found') {
+        throw error;
+      }
+
+      userRecord = await auth.createUser({
+        phoneNumber: formattedPhone,
+      });
     }
 
     if (userRecord.disabled) {
@@ -524,41 +633,62 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     }
 
     const customToken = await auth.createCustomToken(userRecord.uid);
-    return res.status(200).json({ success: true, customToken });
+
+    return res.status(200).json({
+      success: true,
+      customToken,
+    });
   } catch (error) {
     console.error('Error verifying OTP:', error);
-    return res.status(500).json({ error: 'Unable to verify code right now.' });
+
+    return res.status(500).json({
+      error: 'Unable to verify code right now.',
+    });
   }
 });
 
 // ==========================================
-// --- NOTIFICATION ENDPOINTS ---
+// NOTIFICATION ENDPOINTS
 // ==========================================
 
 app.post('/send-notification', async (req, res) => {
   const { token, title, body, data } = req.body;
 
   if (!token) {
-    return res.status(400).json({ error: 'Missing FCM device token' });
+    return res.status(400).json({
+      error: 'Missing FCM device token',
+    });
   }
 
   const message = {
     token: token,
+
     notification: {
       title: title || 'New Update',
       body: body || '',
     },
+
     data: Object.fromEntries(
-      Object.entries(data || {}).map(([key, value]) => [key, String(value)])
+      Object.entries(data || {}).map(([key, value]) => [
+        key,
+        String(value),
+      ])
     ),
   };
 
   try {
     const response = await getMessaging().send(message);
-    res.status(200).json({ success: true, messageId: response });
+
+    res.status(200).json({
+      success: true,
+      messageId: response,
+    });
   } catch (error) {
     console.error('Error sending FCM message:', error);
-    res.status(500).json({ error: error.message });
+
+    res.status(500).json({
+      error: error.message,
+    });
   }
 });
 
@@ -567,24 +697,31 @@ app.post('/send-order-notification', async (req, res) => {
     const { restaurantId, orderId, customerName } = req.body;
 
     if (!restaurantId) {
-      return res.status(400).json({ error: 'Missing restaurantId' });
+      return res.status(400).json({
+        error: 'Missing restaurantId',
+      });
     }
 
     const snapshot = await getDatabase()
       .ref(`restaurants/${restaurantId}/fcmToken`)
       .once('value');
+
     const fcmToken = snapshot.val();
 
     if (!fcmToken) {
-      return res.status(404).json({ error: 'Restaurant FCM token not found' });
+      return res.status(404).json({
+        error: 'Restaurant FCM token not found',
+      });
     }
 
     const message = {
       token: fcmToken,
+
       notification: {
         title: 'تم استلام طلب جديد! 🍔',
         body: `الطلب رقم #${orderId || ''} تم وضعه من قبل  ${customerName || 'زبون'}.`,
       },
+
       data: {
         orderId: orderId || '',
         click_action: 'FLUTTER_NOTIFICATION_CLICK',
@@ -592,10 +729,17 @@ app.post('/send-order-notification', async (req, res) => {
     };
 
     const response = await getMessaging().send(message);
-    res.status(200).json({ success: true, messageId: response });
+
+    res.status(200).json({
+      success: true,
+      messageId: response,
+    });
   } catch (error) {
     console.error('Error sending order notification:', error);
-    res.status(500).json({ error: error.message });
+
+    res.status(500).json({
+      error: error.message,
+    });
   }
 });
 
@@ -604,24 +748,31 @@ app.post('/send-driver-notification', async (req, res) => {
     const { driverId, orderId, restaurantName } = req.body;
 
     if (!driverId) {
-      return res.status(400).json({ error: 'Missing driverId' });
+      return res.status(400).json({
+        error: 'Missing driverId',
+      });
     }
 
     const snapshot = await getDatabase()
       .ref(`users/${driverId}/fcmToken`)
       .once('value');
+
     const fcmToken = snapshot.val();
 
     if (!fcmToken) {
-      return res.status(404).json({ error: 'Driver FCM token not found' });
+      return res.status(404).json({
+        error: 'Driver FCM token not found',
+      });
     }
 
     const message = {
       token: fcmToken,
+
       notification: {
         title: 'لديك مهمة جديدة! 🚚',
         body: `لديك طلب في  ${restaurantName || 'مطعم'}.`,
       },
+
       data: {
         orderId: orderId || '',
         click_action: 'FLUTTER_NOTIFICATION_CLICK',
@@ -629,36 +780,50 @@ app.post('/send-driver-notification', async (req, res) => {
     };
 
     const response = await getMessaging().send(message);
-    res.status(200).json({ success: true, messageId: response });
+
+    res.status(200).json({
+      success: true,
+      messageId: response,
+    });
   } catch (error) {
     console.error('Error sending driver notification:', error);
-    res.status(500).json({ error: error.message });
+
+    res.status(500).json({
+      error: error.message,
+    });
   }
 });
 
-  app.post('/send-customer-notification', async (req, res) => {
+app.post('/send-customer-notification', async (req, res) => {
   try {
     const { customerId, orderId, reason } = req.body;
 
     if (!customerId) {
-      return res.status(400).json({ error: 'Missing customerId' });
+      return res.status(400).json({
+        error: 'Missing customerId',
+      });
     }
 
     const snapshot = await getDatabase()
       .ref(`users/${customerId}/fcmToken`)
       .once('value');
+
     const fcmToken = snapshot.val();
 
     if (!fcmToken) {
-      return res.status(404).json({ error: 'Customer FCM token not found' });
+      return res.status(404).json({
+        error: 'Customer FCM token not found',
+      });
     }
 
     const message = {
       token: fcmToken,
+
       notification: {
         title: 'تم إلغاء الطلب ❌',
         body: `عذراً، تم إلغاء طلبك رقم #${orderId || ''}. السبب: ${reason || 'غير متوفر'}`,
       },
+
       data: {
         orderId: orderId || '',
         reason: reason || '',
@@ -667,66 +832,114 @@ app.post('/send-driver-notification', async (req, res) => {
     };
 
     const response = await getMessaging().send(message);
-    res.status(200).json({ success: true, messageId: response });
+
+    res.status(200).json({
+      success: true,
+      messageId: response,
+    });
   } catch (error) {
     console.error('Error sending customer notification:', error);
-    res.status(500).json({ error: error.message });
+
+    res.status(500).json({
+      error: error.message,
+    });
   }
 });
 
-app.post('/send-restaurant-cancellation-notification', async (req, res) => {
-  try {
-    const { restaurantId, orderId, customerName, reason } = req.body;
+app.post(
+  '/send-restaurant-cancellation-notification',
+  async (req, res) => {
+    try {
+      const {
+        restaurantId,
+        orderId,
+        customerName,
+        reason,
+      } = req.body;
 
-    if (!restaurantId) {
-      return res.status(400).json({ error: 'Missing restaurantId' });
+      if (!restaurantId) {
+        return res.status(400).json({
+          error: 'Missing restaurantId',
+        });
+      }
+
+      const snapshot = await getDatabase()
+        .ref(`restaurants/${restaurantId}/fcmToken`)
+        .once('value');
+
+      const fcmToken = snapshot.val();
+
+      if (!fcmToken) {
+        return res.status(404).json({
+          error: 'Restaurant FCM token not found',
+        });
+      }
+
+      const message = {
+        token: fcmToken,
+
+        notification: {
+          title: 'تم إلغاء الطلب من قبل الزبون ❌',
+          body: `الزبون ${customerName || 'الزبون'} قام بإلغاء الطلب رقم #${orderId || ''}. السبب: ${reason || 'غير متوفر'}`,
+        },
+
+        data: {
+          orderId: orderId || '',
+          reason: reason || '',
+          click_action: 'FLUTTER_NOTIFICATION_CLICK',
+        },
+      };
+
+      const response = await getMessaging().send(message);
+
+      res.status(200).json({
+        success: true,
+        messageId: response,
+      });
+    } catch (error) {
+      console.error(
+        'Error sending restaurant cancellation notification:',
+        error
+      );
+
+      res.status(500).json({
+        error: error.message,
+      });
     }
-
-    const snapshot = await getDatabase()
-      .ref(`restaurants/${restaurantId}/fcmToken`)
-      .once('value');
-    const fcmToken = snapshot.val();
-
-    if (!fcmToken) {
-      return res.status(404).json({ error: 'Restaurant FCM token not found' });
-    }
-
-    const message = {
-      token: fcmToken,
-      notification: {
-        title: 'تم إلغاء الطلب من قبل الزبون ❌',
-        body: `الزبون ${customerName || 'الزبون'} قام بإلغاء الطلب رقم #${orderId || ''}. السبب: ${reason || 'غير متوفر'}`,
-      },
-      data: {
-        orderId: orderId || '',
-        reason: reason || '',
-        click_action: 'FLUTTER_NOTIFICATION_CLICK',
-      },
-    };
-
-    const response = await getMessaging().send(message);
-    res.status(200).json({ success: true, messageId: response });
-  } catch (error) {
-    console.error('Error sending restaurant cancellation notification:', error);
-    res.status(500).json({ error: error.message });
   }
-});
+);
 
-// Consistent response for unknown API paths.
+// ==========================================
+// 404 AND ERROR HANDLERS
+// ==========================================
+
 app.use((req, res) => {
-  res.status(404).json({ error: 'Endpoint not found' });
-});
-
-// Catch malformed JSON and unexpected Express middleware errors.
-app.use((err, req, res, next) => {
-  console.error('Unhandled HTTP error:', err);
-  if (res.headersSent) return next(err);
-  res.status(err.status || 500).json({
-    error: err.status === 400 ? 'Invalid JSON request body.' : 'Internal server error.',
+  res.status(404).json({
+    error: 'Endpoint not found',
   });
 });
 
+app.use((err, req, res, next) => {
+  console.error('Unhandled HTTP error:', err);
+
+  if (res.headersSent) {
+    return next(err);
+  }
+
+  res.status(err.status || 500).json({
+    error:
+      err.status === 400
+        ? 'Invalid JSON request body.'
+        : 'Internal server error.',
+  });
+});
+
+// ==========================================
+// START SERVER
+// ==========================================
+
 const PORT = process.env.PORT || 10000;
+
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server is running on port ${PORT}`);
   connectToWhatsApp();
