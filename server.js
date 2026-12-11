@@ -498,11 +498,14 @@ app.post('/api/auth/send-otp', async (req, res) => {
 
     const otpRef = rtdb.ref(`phone_otps/${cleanNumber}`);
 
+    // Keep the OTP record for diagnostics, but do not allow verification
+    // until WhatsApp delivery has been confirmed.
     await otpRef.set({
       code: otpCode,
       expiresAt,
       attempts: 0,
       createdAt: Date.now(),
+      deliveryStatus: 'pending',
     });
 
     try {
@@ -530,7 +533,21 @@ app.post('/api/auth/send-otp', async (req, res) => {
         }
       );
     } catch (sendError) {
-      await otpRef.remove().catch(() => {});
+      // Preserve the OTP record so we can inspect the failed attempt in RTDB.
+      // Verification rejects records unless deliveryStatus is exactly 'sent'.
+      await otpRef.update({
+        // Do not retain the actual verification secret after a failed send.
+        code: null,
+        deliveryStatus: 'failed',
+        deliveryFailedAt: Date.now(),
+        deliveryError: {
+          name: String(sendError?.name || 'Error'),
+          message: String(sendError?.message || 'WhatsApp delivery failed'),
+          statusCode: sendError?.output?.statusCode || sendError?.data?.statusCode || null,
+        },
+      }).catch((dbError) => {
+        console.error('Could not mark OTP delivery as failed:', dbError?.message);
+      });
 
       console.error('WhatsApp OTP delivery failed:', {
         name: sendError?.name,
@@ -542,9 +559,17 @@ app.post('/api/auth/send-otp', async (req, res) => {
 
       return res.status(502).json({
         error:
-          'WhatsApp could not deliver the verification code. Check the number and try again.',
+          'WhatsApp could not deliver the verification code. The failed attempt was retained for diagnostics; request a new code.',
       });
     }
+
+    // Mark it usable only after Baileys confirms the send operation.
+    await otpRef.update({
+      deliveryStatus: 'sent',
+      sentAt: Date.now(),
+      deliveryError: null,
+      deliveryFailedAt: null,
+    });
 
     return res.status(200).json({
       success: true,
@@ -599,6 +624,14 @@ app.post('/api/auth/verify-otp', async (req, res) => {
         return null;
       }
 
+      // Never accept a code whose WhatsApp delivery was not confirmed.
+      if (current.deliveryStatus !== 'sent') {
+        verificationResult = current.deliveryStatus === 'failed'
+          ? 'delivery_failed'
+          : 'delivery_pending';
+        return; // abort without deleting the diagnostic record
+      }
+
       const attempts = Number(current.attempts || 0);
 
       if (attempts >= 5) {
@@ -631,6 +664,18 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     if (verificationResult === 'expired') {
       return res.status(400).json({
         error: 'Verification code has expired.',
+      });
+    }
+
+    if (verificationResult === 'delivery_failed') {
+      return res.status(400).json({
+        error: 'WhatsApp did not deliver this code. Please request a new code.',
+      });
+    }
+
+    if (verificationResult === 'delivery_pending') {
+      return res.status(409).json({
+        error: 'WhatsApp delivery is not confirmed yet. Please wait or request a new code.',
       });
     }
 
