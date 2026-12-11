@@ -9,10 +9,19 @@ const {
   initAuthCreds,
   BufferJSON,
   proto,
+  fetchLatestBaileysVersion,
+  Browsers,
 } = require('@whiskeysockets/baileys');
-const qrcode = require('qrcode-terminal');
+const qrcodeTerminal = require('qrcode-terminal');
 const { Boom } = require('@hapi/boom');
 const cors = require('cors');
+
+let qrcodePng = null;
+try {
+  qrcodePng = require('qrcode');
+} catch (_) {
+  // Optional: install 'qrcode' package to also view QR as PNG at GET /qr
+}
 
 const app = express();
 app.use(express.json());
@@ -113,7 +122,7 @@ async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
 }
 
 // ==========================================
-// --- KEEP-ALIVE & STATUS ENDPOINT ---
+// --- KEEP-ALIVE, STATUS & QR ENDPOINTS ---
 // ==========================================
 app.get('/', (req, res) => {
   res.status(200).json({
@@ -121,7 +130,36 @@ app.get('/', (req, res) => {
     service: 'WhatsApp OTP & Notification Backend',
     whatsappReady: isWhatsAppReady,
     hasPendingQr: Boolean(latestQrString),
+    sessionPath: SESSION_DB_PATH,
     timestamp: new Date().toISOString(),
+  });
+});
+
+app.get('/qr', async (req, res) => {
+  if (isWhatsAppReady) {
+    return res
+      .status(200)
+      .send('<h2>WhatsApp is already connected and ready.</h2>');
+  }
+  if (!latestQrString) {
+    return res
+      .status(404)
+      .send(
+        '<h2>No active QR code right now. Check server logs or wait for Baileys to emit a new QR.</h2>'
+      );
+  }
+  if (qrcodePng) {
+    try {
+      const pngBuffer = await qrcodePng.toBuffer(latestQrString, { width: 320 });
+      res.setHeader('Content-Type', 'image/png');
+      return res.send(pngBuffer);
+    } catch (err) {
+      return res.status(500).send(`Error rendering QR image: ${err.message}`);
+    }
+  }
+  return res.status(200).json({
+    message: 'Install "qrcode" npm package to view PNG, or scan ASCII QR in logs.',
+    qr: latestQrString,
   });
 });
 
@@ -133,12 +171,17 @@ async function connectToWhatsApp() {
 
   try {
     const { state, saveCreds } = await useFirebaseAuthState(SESSION_DB_PATH);
+    const { version, isLatest } = await fetchLatestBaileysVersion();
+    console.log(
+      `Using WA Web version: ${version.join('.')} (isLatest: ${isLatest})`
+    );
 
     waSock = makeWASocket({
+      version,
       printQRInTerminal: false,
       auth: state,
       markOnlineOnConnect: false,
-      browser: ['WhatsApp OTP Service', 'Firefox', '1.0.0'],
+      browser: Browsers.ubuntu('Firefox'),
     });
 
     waSock.ev.on('connection.update', (update) => {
@@ -149,7 +192,7 @@ async function connectToWhatsApp() {
         console.log(
           '\n📱 Scan this QR code with your WhatsApp Business app (Linked Devices):'
         );
-        qrcode.generate(qr, { small: true });
+        qrcodeTerminal.generate(qr, { small: true });
       }
 
       if (connection === 'close') {
@@ -168,23 +211,26 @@ async function connectToWhatsApp() {
         );
 
         if (shouldReconnect) {
-          // Immediate retry on restartRequired (515), brief backoff otherwise
           const delayMs =
-            statusCode === DisconnectReason.restartRequired ? 0 : 2000;
+            statusCode === DisconnectReason.restartRequired
+              ? 0
+              : statusCode === 405
+              ? 10000
+              : 2500;
           setTimeout(() => {
             connectToWhatsApp();
           }, delayMs);
         } else {
           latestQrString = null;
           console.log(
-            '❌ WhatsApp session was logged out. Delete the session node in Firebase RTDB to generate a fresh QR.'
+            `❌ WhatsApp session was logged out. Remove "${SESSION_DB_PATH}" in Firebase RTDB and restart to generate a fresh QR.`
           );
         }
       } else if (connection === 'open') {
         latestQrString = null;
         isConnecting = false;
         console.log(
-          '✅ WhatsApp Business connected! Session & keys are persisted in Firebase RTDB.'
+          `✅ WhatsApp Business connected! Session & keys saved under "${SESSION_DB_PATH}" in Firebase RTDB.`
         );
         setTimeout(() => {
           isWhatsAppReady = true;
@@ -218,7 +264,7 @@ async function connectToWhatsApp() {
     console.error('Error initializing WhatsApp socket:', err);
     setTimeout(() => {
       connectToWhatsApp();
-    }, 3000);
+    }, 5000);
   }
 }
 
