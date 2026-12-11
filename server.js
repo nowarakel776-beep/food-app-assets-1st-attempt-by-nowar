@@ -9,13 +9,21 @@ const {
   initAuthCreds,
   BufferJSON,
   proto,
-  fetchLatestBaileysVersion,
+  makeCacheableSignalKeyStore,
   Browsers,
 } = require('@whiskeysockets/baileys');
 const qrcodeTerminal = require('qrcode-terminal');
 const { Boom } = require('@hapi/boom');
 const cors = require('cors');
 const crypto = require('crypto');
+const pino = require('pino');
+
+// Keep Baileys logs quiet by default. Set BAILEYS_LOG_LEVEL=debug temporarily
+// in Render when collecting diagnostics. Debug logs can contain phone/JID
+// metadata, so do not leave debug logging enabled longer than necessary.
+const baileysLogger = pino({
+  level: process.env.BAILEYS_LOG_LEVEL || 'warn',
+});
 
 const requiredFirebaseEnv = [
   'FIREBASE_PROJECT_ID',
@@ -60,6 +68,8 @@ initializeApp({
     'https://foodiehub-5919d-default-rtdb.firebaseio.com',
 });
 
+// Use a new default path so old/corrupt auth data is not silently reused.
+// You can override this in Render with WHATSAPP_SESSION_PATH.
 const SESSION_DB_PATH =
   process.env.WHATSAPP_SESSION_PATH || 'tikram_whatsapp_session_v3';
 
@@ -88,20 +98,19 @@ const encodePathKey = (key) =>
 // FIREBASE AUTH STATE ADAPTER FOR BAILEYS
 // ==========================================
 //
-// Auth values are written as JSON STRINGS using BufferJSON, while reads
-// accept both those strings and legacy Firebase OBJECT records. BufferJSON
-// revival restores Buffer/Uint8Array values before Baileys uses the keys.
+// Firebase may contain either legacy nested objects or JSON strings.
+// Parse both formats without renaming Baileys fields, preserving
+// Buffer/Uint8Array data and protobuf-shaped objects.
 
 async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
   const db = getDatabase();
   const ref = db.ref(dbPath);
 
-  // Read both formats found in Realtime Database:
-  // 1) JSON strings written by this adapter.
-  // 2) Firebase objects written by the earlier adapter.
-  //
-  // Round-tripping object values through JSON.parse with BufferJSON.reviver
-  // restores BufferJSON-encoded Buffers in the same way as string records.
+  // Accept both formats already present in Firebase:
+  // 1) JSON strings written by the newer adapter.
+  // 2) Plain objects written by the earlier adapter.
+  // Round-tripping object records through BufferJSON.reviver restores
+  // BufferJSON-encoded Buffer values just like parsing a JSON string.
   const parseAuthValue = (raw, label) => {
     if (raw === null || raw === undefined) return null;
 
@@ -115,10 +124,7 @@ async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
           `Invalid JSON in WhatsApp auth data at ${label}: ${error.message}`
         );
       }
-    } else if (
-      typeof raw === 'object' &&
-      !Array.isArray(raw)
-    ) {
+    } else if (typeof raw === 'object' && !Array.isArray(raw)) {
       parsed = raw;
     } else {
       throw new Error(
@@ -127,7 +133,6 @@ async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
       );
     }
 
-    // Apply the Baileys BufferJSON reviver to both storage formats.
     return JSON.parse(JSON.stringify(parsed), BufferJSON.reviver);
   };
 
@@ -276,16 +281,16 @@ async function connectToWhatsApp() {
     const { state, saveCreds } =
       await useFirebaseAuthState(SESSION_DB_PATH);
 
-    const { version, isLatest } = await fetchLatestBaileysVersion();
-
-    console.log(
-      `Using WA Web version: ${version.join('.')} (isLatest: ${isLatest})`
-    );
-
+    // Use the WhatsApp Web version bundled/tested with this Baileys release.
+    // Fetching the newest WA Web version on every boot can pair a newer
+    // protocol with older Baileys protobuf definitions.
     const socket = makeWASocket({
-      version,
+      logger: baileysLogger,
       printQRInTerminal: false,
-      auth: state,
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),
+      },
       markOnlineOnConnect: false,
       browser: Browsers.ubuntu('Firefox'),
       syncFullHistory: false,
@@ -490,7 +495,13 @@ app.post('/api/auth/send-otp', async (req, res) => {
     } catch (sendError) {
       await otpRef.remove().catch(() => {});
 
-      console.error('WhatsApp OTP delivery failed:', sendError);
+      console.error('WhatsApp OTP delivery failed:', {
+        name: sendError?.name,
+        message: sendError?.message,
+        data: sendError?.data,
+        statusCode: sendError?.output?.statusCode,
+        stack: sendError?.stack,
+      });
 
       return res.status(502).json({
         error:
@@ -933,5 +944,7 @@ const PORT = process.env.PORT || 10000;
 
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server is running on port ${PORT}`);
+  console.log(`WhatsApp Firebase session path: ${SESSION_DB_PATH}`);
+  console.log(`Baileys log level: ${baileysLogger.level}`);
   connectToWhatsApp();
 });
