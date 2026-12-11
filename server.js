@@ -88,27 +88,47 @@ const encodePathKey = (key) =>
 // FIREBASE AUTH STATE ADAPTER FOR BAILEYS
 // ==========================================
 //
-// Important: Baileys auth values are serialized as JSON STRINGS using
-// BufferJSON. Do not recursively rename properties inside these values.
-// This preserves Buffer/Uint8Array data and protobuf-shaped objects.
+// Auth values are written as JSON STRINGS using BufferJSON, while reads
+// accept both those strings and legacy Firebase OBJECT records. BufferJSON
+// revival restores Buffer/Uint8Array values before Baileys uses the keys.
 
 async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
   const db = getDatabase();
   const ref = db.ref(dbPath);
 
+  // Read both formats found in Realtime Database:
+  // 1) JSON strings written by this adapter.
+  // 2) Firebase objects written by the earlier adapter.
+  //
+  // Round-tripping object values through JSON.parse with BufferJSON.reviver
+  // restores BufferJSON-encoded Buffers in the same way as string records.
   const parseAuthValue = (raw, label) => {
     if (raw === null || raw === undefined) return null;
 
-    // The previous adapter stored nested objects. Do not silently interpret
-    // those as the new format: use a fresh session path instead.
-    if (typeof raw !== 'string') {
+    let parsed;
+
+    if (typeof raw === 'string') {
+      try {
+        parsed = JSON.parse(raw);
+      } catch (error) {
+        throw new Error(
+          `Invalid JSON in WhatsApp auth data at ${label}: ${error.message}`
+        );
+      }
+    } else if (
+      typeof raw === 'object' &&
+      !Array.isArray(raw)
+    ) {
+      parsed = raw;
+    } else {
       throw new Error(
-        `Incompatible legacy WhatsApp auth data at ${label}. ` +
-        `Use a new WHATSAPP_SESSION_PATH and pair WhatsApp again.`
+        `Unsupported WhatsApp auth value at ${label}; ` +
+        `expected a JSON string or object, received ${typeof raw}.`
       );
     }
 
-    return JSON.parse(raw, BufferJSON.reviver);
+    // Apply the Baileys BufferJSON reviver to both storage formats.
+    return JSON.parse(JSON.stringify(parsed), BufferJSON.reviver);
   };
 
   const stringifyAuthValue = (value) =>
