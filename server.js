@@ -15,6 +15,21 @@ const {
 const qrcodeTerminal = require('qrcode-terminal');
 const { Boom } = require('@hapi/boom');
 const cors = require('cors');
+const crypto = require('crypto');
+
+const requiredFirebaseEnv = [
+  'FIREBASE_PROJECT_ID',
+  'FIREBASE_CLIENT_EMAIL',
+  'FIREBASE_PRIVATE_KEY',
+];
+const missingFirebaseEnv = requiredFirebaseEnv.filter(
+  (name) => !process.env[name]
+);
+if (missingFirebaseEnv.length) {
+  throw new Error(
+    `Missing required Firebase environment variables: ${missingFirebaseEnv.join(', ')}`
+  );
+}
 
 let qrcodePng = null;
 try {
@@ -24,7 +39,7 @@ try {
 }
 
 const app = express();
-app.use(express.json());
+app.use(express.json({ limit: '1mb' }));
 app.use(cors());
 
 // Initialize Firebase Admin using environment variables & Realtime Database URL
@@ -58,11 +73,47 @@ const cleanPhoneNumber = (phone) => {
   return digits;
 };
 
-// Firebase RTDB forbids '.', '#', '$', '[', and ']' in path segments
-const sanitizeKey = (key) =>
-  String(key ?? '')
-    .replace(/[.#$\[\]]/g, '_')
-    .trim();
+// Firebase RTDB forbids '.', '#', '$', '[', ']' in object keys.
+// Encode EVERY nested key reversibly before storing Baileys Signal state.
+const encodePathKey = (key) =>
+  `p_${Buffer.from(String(key ?? ''), 'utf8').toString('base64url')}`;
+
+function encodeFirebaseKeys(value) {
+  if (Array.isArray(value)) return value.map(encodeFirebaseKeys);
+  if (value !== null && typeof value === 'object') {
+    const result = {};
+    for (const [key, nestedValue] of Object.entries(value)) {
+      // Prefix makes encoded keys unambiguous and Firebase-safe.
+      const encodedKey = `k_${Buffer.from(key, 'utf8').toString('base64url')}`;
+      result[encodedKey] = encodeFirebaseKeys(nestedValue);
+    }
+    return result;
+  }
+  return value;
+}
+
+function decodeFirebaseKeys(value) {
+  if (Array.isArray(value)) return value.map(decodeFirebaseKeys);
+  if (value !== null && typeof value === 'object') {
+    const result = {};
+    for (const [key, nestedValue] of Object.entries(value)) {
+      if (!key.startsWith('k_')) {
+        throw new Error(
+          'Legacy WhatsApp session format detected. Delete the old WhatsApp session node in Firebase and scan a new QR code.'
+        );
+      }
+      const encoded = key.slice(2);
+      const decodedKey = Buffer.from(encoded, 'base64url').toString('utf8');
+      // Reject malformed/non-canonical encodings rather than silently corrupting state.
+      if (Buffer.from(decodedKey, 'utf8').toString('base64url') !== encoded) {
+        throw new Error('Invalid encoded WhatsApp session key in Firebase.');
+      }
+      result[decodedKey] = decodeFirebaseKeys(nestedValue);
+    }
+    return result;
+  }
+  return value;
+}
 
 // ==========================================
 // --- FIREBASE AUTH STATE ADAPTER FOR BAILEYS ---
@@ -70,7 +121,6 @@ const sanitizeKey = (key) =>
 async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
   const db = getDatabase();
   const ref = db.ref(dbPath);
-
   const snapshot = await ref.once('value');
   const data = snapshot.val() || {};
 
@@ -90,46 +140,59 @@ async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
       creds,
       keys: {
         get: async (type, ids) => {
-          const safeCategory = sanitizeKey(type);
-          if (!safeCategory) return {};
+          const safeCategory = encodePathKey(type);
           const dataSnap = await ref
             .child('keys')
             .child(safeCategory)
             .once('value');
           const allKeys = dataSnap.val() || {};
-          const obj = {};
+          const result = {};
+
           for (const id of ids) {
-            const safeId = sanitizeKey(id);
-            if (!safeId) continue;
-            let value = allKeys[safeId] ?? allKeys[id];
-            if (value) {
-              if (type === 'app-state-sync-key') {
-                value = proto.Message.AppStateSyncKeyData.fromObject(value);
-              }
-              obj[id] = JSON.parse(JSON.stringify(value), BufferJSON.reviver);
-            }
+            const safeId = encodePathKey(id);
+            const storedValue = allKeys[safeId];
+            if (storedValue === undefined || storedValue === null) continue;
+
+            const decodedValue = decodeFirebaseKeys(storedValue);
+            const restoredValue = JSON.parse(
+              JSON.stringify(decodedValue),
+              BufferJSON.reviver
+            );
+
+            result[id] =
+              type === 'app-state-sync-key'
+                ? proto.Message.AppStateSyncKeyData.fromObject(restoredValue)
+                : restoredValue;
           }
-          return obj;
+          return result;
         },
+
         set: async (data) => {
           const tasks = [];
+
           for (const category of Object.keys(data)) {
-            const safeCategory = sanitizeKey(category);
-            if (!safeCategory) continue;
-            for (const id of Object.keys(data[category])) {
-              const safeId = sanitizeKey(id);
-              if (!safeId) continue;
+            const safeCategory = encodePathKey(category);
+
+            for (const id of Object.keys(data[category] || {})) {
+              const safeId = encodePathKey(id);
+
               const value = data[category][id];
-              const path = ref.child('keys').child(safeCategory).child(safeId);
-              if (value) {
-                tasks.push(
-                  path.set(JSON.parse(JSON.stringify(value, BufferJSON.replacer)))
-                );
+              const keyRef = ref
+                .child('keys')
+                .child(safeCategory)
+                .child(safeId);
+
+              if (value === null || value === undefined) {
+                tasks.push(keyRef.remove());
               } else {
-                tasks.push(path.remove());
+                const serialized = JSON.parse(
+                  JSON.stringify(value, BufferJSON.replacer)
+                );
+                tasks.push(keyRef.set(encodeFirebaseKeys(serialized)));
               }
             }
           }
+
           await Promise.all(tasks);
         },
       },
@@ -183,7 +246,7 @@ app.get('/qr', async (req, res) => {
 
 // Initialize Baileys WhatsApp Connection with QR + Firebase RTDB Persistence
 async function connectToWhatsApp() {
-  if (isConnecting) return;
+  if (isConnecting || (waSock && isWhatsAppReady)) return;
   isConnecting = true;
   isWhatsAppReady = false;
 
@@ -194,29 +257,33 @@ async function connectToWhatsApp() {
       `Using WA Web version: ${version.join('.')} (isLatest: ${isLatest})`
     );
 
-    waSock = makeWASocket({
+    const socket = makeWASocket({
       version,
       printQRInTerminal: false,
       auth: state,
       markOnlineOnConnect: false,
       browser: Browsers.ubuntu('Firefox'),
       syncFullHistory: false,
+      // Avoid downloading the full message history during deployment/reconnect.
     });
 
-    waSock.ev.on('connection.update', (update) => {
+    waSock = socket;
+
+    socket.ev.on('connection.update', (update) => {
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
         latestQrString = qr;
-        console.log(
-          '\n📱 Scan this QR code with your WhatsApp Business app (Linked Devices):'
-        );
+        console.log('\n📱 Scan this QR with WhatsApp Business > Linked devices:');
         qrcodeTerminal.generate(qr, { small: true });
       }
 
       if (connection === 'close') {
-        isWhatsAppReady = false;
-        isConnecting = false;
+        if (waSock === socket) {
+          waSock = null;
+          isWhatsAppReady = false;
+          isConnecting = false;
+        }
 
         const statusCode =
           lastDisconnect?.error instanceof Boom
@@ -225,68 +292,74 @@ async function connectToWhatsApp() {
 
         const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
         console.log(
-          `WhatsApp connection closed (code: ${statusCode ?? 'unknown'}), reconnecting:`,
-          shouldReconnect
+          `WhatsApp connection closed (code: ${statusCode ?? 'unknown'}), reconnecting: ${shouldReconnect}`
         );
 
         if (shouldReconnect) {
           const delayMs =
             statusCode === DisconnectReason.restartRequired
-              ? 0
+              ? 1000
               : statusCode === 405
-              ? 10000
-              : 2500;
+                ? 10000
+                : 5000;
+
           setTimeout(() => {
-            connectToWhatsApp();
+            connectToWhatsApp().catch((err) =>
+              console.error('WhatsApp reconnect failed:', err)
+            );
           }, delayMs);
         } else {
           latestQrString = null;
-          console.log(
-            `❌ WhatsApp session was logged out. Remove "${SESSION_DB_PATH}" in Firebase RTDB and restart to generate a fresh QR.`
+          console.error(
+            `WhatsApp logged out. Delete "${SESSION_DB_PATH}" in Firebase RTDB and restart to pair again.`
           );
         }
       } else if (connection === 'open') {
         latestQrString = null;
         isConnecting = false;
+        isWhatsAppReady = true;
         console.log(
-          `✅ WhatsApp Business connected! Session & keys saved under "${SESSION_DB_PATH}" in Firebase RTDB.`
+          `✅ WhatsApp connected. Session stored at "${SESSION_DB_PATH}".`
         );
-        setTimeout(() => {
-          isWhatsAppReady = true;
-        }, 3000);
       }
     });
 
-    // Save updated credentials and Signal/session keys to Firebase RTDB
-    waSock.ev.on('creds.update', async () => {
-      await saveCreds();
+    socket.ev.on('creds.update', () => {
+      saveCreds().catch((err) =>
+        console.error('Failed to persist WhatsApp credentials:', err)
+      );
     });
 
-    // Silent/unmonitored notice for inbound replies from users
-    waSock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type === 'notify') {
-        const incomingMsg = messages[0];
-        if (!incomingMsg.key.fromMe && incomingMsg.message) {
-          const senderJid = incomingMsg.key.remoteJid;
-          await waSock.sendMessage(
-            senderJid,
-            {
-              text: '⚠️ This is an automated notification channel. Please enter your verification code inside the app. Replies are unmonitored.',
-            },
-            { quoted: incomingMsg }
-          );
+    socket.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify') return;
+
+      for (const incomingMsg of messages || []) {
+        if (!incomingMsg?.key?.fromMe && incomingMsg?.message) {
+          try {
+            await socket.sendMessage(
+              incomingMsg.key.remoteJid,
+              {
+                text: '⚠️ This is an automated notification channel. Please enter your verification code inside the app. Replies are unmonitored.',
+              },
+              { quoted: incomingMsg }
+            );
+          } catch (err) {
+            console.error('Could not send automated WhatsApp reply:', err);
+          }
         }
       }
     });
   } catch (err) {
     isConnecting = false;
+    waSock = null;
+    isWhatsAppReady = false;
     console.error('Error initializing WhatsApp socket:', err);
     setTimeout(() => {
-      connectToWhatsApp();
-    }, 5000);
+      connectToWhatsApp().catch((retryErr) =>
+        console.error('WhatsApp initialization retry failed:', retryErr)
+      );
+    }, 10000);
   }
-}
-
 // ==========================================
 // --- WHATSAPP OTP & AUTHENTICATION ROUTES ---
 // ==========================================
@@ -294,112 +367,167 @@ async function connectToWhatsApp() {
 // 1. Send OTP Route
 app.post('/api/auth/send-otp', async (req, res) => {
   try {
-    const { phoneNumber } = req.body;
+    const { phoneNumber } = req.body || {};
     if (!phoneNumber) {
       return res.status(400).json({ error: 'Phone number is required' });
     }
 
     const cleanNumber = cleanPhoneNumber(phoneNumber);
-    const rtdb = getDatabase();
+    if (!/^\d{8,15}$/.test(cleanNumber)) {
+      return res.status(400).json({
+        error: 'Invalid phone number. Use international format, for example +9639xxxxxxxx.',
+      });
+    }
 
     if (!waSock || !isWhatsAppReady) {
       return res.status(503).json({
-        error:
-          'WhatsApp bot is still syncing after wake-up. Please try again in 5 seconds.',
+        error: 'WhatsApp is not connected yet. Please try again shortly.',
       });
     }
+
+    const rtdb = getDatabase();
 
     try {
       const blacklistSnap = await rtdb
         .ref(`blacklisted_phones/${cleanNumber}`)
         .once('value');
       if (blacklistSnap.exists()) {
-        return res
-          .status(403)
-          .json({ error: 'This phone number has been suspended.' });
+        return res.status(403).json({
+          error: 'This phone number has been suspended.',
+        });
       }
     } catch (ruleErr) {
-      console.log('Skipping blacklist check:', ruleErr.message);
+      // Do not bypass a failed blacklist lookup: it is a security check.
+      console.error('Blacklist lookup failed:', ruleErr);
+      return res.status(503).json({
+        error: 'Unable to validate this phone number right now.',
+      });
     }
 
-    const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
+    // Cryptographically secure six-digit OTP.
+    const otpCode = crypto.randomInt(100000, 1000000).toString();
     const expiresAt = Date.now() + 3 * 60 * 1000;
+    const otpRef = rtdb.ref(`phone_otps/${cleanNumber}`);
 
-    await rtdb.ref(`phone_otps/${cleanNumber}`).set({
+    // Persist first; remove it again if WhatsApp delivery fails.
+    await otpRef.set({
       code: otpCode,
-      expiresAt: expiresAt,
+      expiresAt,
+      attempts: 0,
+      createdAt: Date.now(),
     });
 
-    const recipientJid = `${cleanNumber}@s.whatsapp.net`;
+    try {
+      await waSock.sendMessage(`${cleanNumber}@s.whatsapp.net`, {
+        text: `Your verification code is: *${otpCode}*\n\nValid for 3 minutes. Do not share this code with anyone.`,
+      });
+    } catch (sendError) {
+      await otpRef.remove().catch(() => {});
+      console.error('WhatsApp OTP delivery failed:', sendError);
+      return res.status(502).json({
+        error: 'WhatsApp could not deliver the verification code. Check the number and try again.',
+      });
+    }
 
-    await waSock.sendMessage(recipientJid, {
-      text: `Your verification code is: *${otpCode}*\n\nValid for 3 minutes.`,
+    return res.status(200).json({
+      success: true,
+      message: 'OTP sent successfully via WhatsApp',
     });
-
-    res
-      .status(200)
-      .json({ success: true, message: 'OTP sent successfully via WhatsApp' });
   } catch (error) {
     console.error('Error sending OTP:', error);
-    res
-      .status(500)
-      .json({ error: 'Internal server error: ' + error.message });
+    return res.status(500).json({ error: 'Unable to send verification code.' });
   }
 });
 
-// 2. Verify OTP & Issue Firebase Custom Token Route
+// 2. Verify OTP & Issue Firebase Custom Token
 app.post('/api/auth/verify-otp', async (req, res) => {
   try {
-    const { phoneNumber, code } = req.body;
-    if (!phoneNumber || !code) {
-      return res
-        .status(400)
-        .json({ error: 'Phone number and code are required' });
+    const { phoneNumber, code } = req.body || {};
+    if (!phoneNumber || code === undefined || code === null) {
+      return res.status(400).json({
+        error: 'Phone number and code are required',
+      });
     }
 
     const cleanNumber = cleanPhoneNumber(phoneNumber);
+    const submittedCode = String(code).trim();
+
+    if (!/^\d{8,15}$/.test(cleanNumber) || !/^\d{6}$/.test(submittedCode)) {
+      return res.status(400).json({ error: 'Invalid phone number or code.' });
+    }
+
     const formattedPhone = `+${cleanNumber}`;
-    const rtdb = getDatabase();
+    const otpRef = getDatabase().ref(`phone_otps/${cleanNumber}`);
 
-    const otpRef = rtdb.ref(`phone_otps/${cleanNumber}`);
-    const otpSnap = await otpRef.once('value');
-
-    if (!otpSnap.exists()) {
-      return res.status(400).json({ error: 'OTP expired or not requested' });
-    }
-
-    const otpData = otpSnap.val();
-    if (otpData.code !== code || Date.now() > otpData.expiresAt) {
-      return res
-        .status(400)
-        .json({ error: 'Invalid or expired verification code' });
-    }
-
-    await otpRef.remove();
-
-    let uid;
-    try {
-      const userRecord = await getAuth().getUserByPhoneNumber(formattedPhone);
-      uid = userRecord.uid;
-
-      if (userRecord.disabled) {
-        return res
-          .status(403)
-          .json({ error: 'This account has been suspended.' });
+    // Transaction atomically consumes a valid OTP and limits guessing attempts.
+    let verificationResult = 'missing';
+    const transaction = await otpRef.transaction((current) => {
+      if (!current) {
+        verificationResult = 'missing';
+        return; // abort
       }
-    } catch (e) {
-      const newUserRecord = await getAuth().createUser({
-        phoneNumber: formattedPhone,
+
+      if (Date.now() > Number(current.expiresAt || 0)) {
+        verificationResult = 'expired';
+        return null; // delete expired code
+      }
+
+      const attempts = Number(current.attempts || 0);
+      if (attempts >= 5) {
+        verificationResult = 'locked';
+        return null;
+      }
+
+      if (String(current.code) !== submittedCode) {
+        verificationResult = 'invalid';
+        return {
+          ...current,
+          attempts: attempts + 1,
+        };
+      }
+
+      verificationResult = 'valid';
+      return null; // consume code exactly once
+    });
+
+    if (!transaction.committed && verificationResult === 'missing') {
+      return res.status(400).json({ error: 'OTP expired or not requested.' });
+    }
+    if (verificationResult === 'expired') {
+      return res.status(400).json({ error: 'Verification code has expired.' });
+    }
+    if (verificationResult === 'locked') {
+      return res.status(429).json({
+        error: 'Too many incorrect attempts. Request a new verification code.',
       });
-      uid = newUserRecord.uid;
+    }
+    if (verificationResult === 'invalid' || !transaction.committed) {
+      return res.status(400).json({
+        error: 'Invalid verification code.',
+      });
     }
 
-    const customToken = await getAuth().createCustomToken(uid);
+    const auth = getAuth();
+    let userRecord;
 
-    res.status(200).json({ success: true, customToken });
+    try {
+      userRecord = await auth.getUserByPhoneNumber(formattedPhone);
+    } catch (error) {
+      if (error.code !== 'auth/user-not-found') throw error;
+      userRecord = await auth.createUser({ phoneNumber: formattedPhone });
+    }
+
+    if (userRecord.disabled) {
+      return res.status(403).json({
+        error: 'This account has been suspended.',
+      });
+    }
+
+    const customToken = await auth.createCustomToken(userRecord.uid);
+    return res.status(200).json({ success: true, customToken });
   } catch (error) {
     console.error('Error verifying OTP:', error);
-    res.status(500).json({ error: 'Internal server error' });
+    return res.status(500).json({ error: 'Unable to verify code right now.' });
   }
 });
 
@@ -420,7 +548,9 @@ app.post('/send-notification', async (req, res) => {
       title: title || 'New Update',
       body: body || '',
     },
-    data: data || {},
+    data: Object.fromEntries(
+      Object.entries(data || {}).map(([key, value]) => [key, String(value)])
+    ),
   };
 
   try {
@@ -506,7 +636,7 @@ app.post('/send-driver-notification', async (req, res) => {
   }
 });
 
-app.post('/send-customer-notification', async (req, res) => {
+  app.post('/send-customer-notification', async (req, res) => {
   try {
     const { customerId, orderId, reason } = req.body;
 
@@ -582,10 +712,22 @@ app.post('/send-restaurant-cancellation-notification', async (req, res) => {
   }
 });
 
+// Consistent response for unknown API paths.
+app.use((req, res) => {
+  res.status(404).json({ error: 'Endpoint not found' });
+});
+
+// Catch malformed JSON and unexpected Express middleware errors.
+app.use((err, req, res, next) => {
+  console.error('Unhandled HTTP error:', err);
+  if (res.headersSent) return next(err);
+  res.status(err.status || 500).json({
+    error: err.status === 400 ? 'Invalid JSON request body.' : 'Internal server error.',
+  });
+});
+
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server is running on port ${PORT}`);
   connectToWhatsApp();
 });
-
-
