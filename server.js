@@ -10,6 +10,7 @@ const {
   BufferJSON,
   proto,
   makeCacheableSignalKeyStore,
+  fetchLatestWaWebVersion,
   Browsers,
 } = require('@whiskeysockets/baileys');
 const qrcodeTerminal = require('qrcode-terminal');
@@ -281,10 +282,27 @@ async function connectToWhatsApp() {
     const { state, saveCreds } =
       await useFirebaseAuthState(SESSION_DB_PATH);
 
-    // Use the WhatsApp Web version bundled/tested with this Baileys release.
-    // Fetching the newest WA Web version on every boot can pair a newer
-    // protocol with older Baileys protobuf definitions.
+    // WhatsApp is currently rejecting Baileys' bundled WA Web revision with
+    // HTTP 405 (client_too_old). Resolve the live client revision before
+    // creating the socket. This function is exported by Baileys 6.7.24.
+    const versionResult = await fetchLatestWaWebVersion();
+
+    if (
+      !versionResult?.isLatest ||
+      !Array.isArray(versionResult.version) ||
+      versionResult.version.length !== 3 ||
+      !versionResult.version.every(Number.isInteger)
+    ) {
+      const reason = versionResult?.error?.message ||
+        'WhatsApp Web did not return a valid client revision';
+      throw new Error(`Could not resolve the live WhatsApp Web version: ${reason}`);
+    }
+
+    const waWebVersion = versionResult.version;
+    console.log(`Using live WhatsApp Web version: ${waWebVersion.join('.')}`);
+
     const socket = makeWASocket({
+      version: waWebVersion,
       logger: baileysLogger,
       printQRInTerminal: false,
       auth: {
