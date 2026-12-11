@@ -58,6 +58,12 @@ const cleanPhoneNumber = (phone) => {
   return digits;
 };
 
+// Firebase RTDB forbids '.', '#', '$', '[', and ']' in path segments
+const sanitizeKey = (key) =>
+  String(key ?? '')
+    .replace(/[.#$\[\]]/g, '_')
+    .trim();
+
 // ==========================================
 // --- FIREBASE AUTH STATE ADAPTER FOR BAILEYS ---
 // ==========================================
@@ -84,11 +90,18 @@ async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
       creds,
       keys: {
         get: async (type, ids) => {
-          const dataSnap = await ref.child('keys').child(type).once('value');
+          const safeCategory = sanitizeKey(type);
+          if (!safeCategory) return {};
+          const dataSnap = await ref
+            .child('keys')
+            .child(safeCategory)
+            .once('value');
           const allKeys = dataSnap.val() || {};
           const obj = {};
           for (const id of ids) {
-            let value = allKeys[id];
+            const safeId = sanitizeKey(id);
+            if (!safeId) continue;
+            let value = allKeys[safeId] ?? allKeys[id];
             if (value) {
               if (type === 'app-state-sync-key') {
                 value = proto.Message.AppStateSyncKeyData.fromObject(value);
@@ -101,9 +114,13 @@ async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
         set: async (data) => {
           const tasks = [];
           for (const category of Object.keys(data)) {
+            const safeCategory = sanitizeKey(category);
+            if (!safeCategory) continue;
             for (const id of Object.keys(data[category])) {
+              const safeId = sanitizeKey(id);
+              if (!safeId) continue;
               const value = data[category][id];
-              const path = ref.child('keys').child(category).child(id);
+              const path = ref.child('keys').child(safeCategory).child(safeId);
               if (value) {
                 tasks.push(
                   path.set(JSON.parse(JSON.stringify(value, BufferJSON.replacer)))
@@ -158,7 +175,8 @@ app.get('/qr', async (req, res) => {
     }
   }
   return res.status(200).json({
-    message: 'Install "qrcode" npm package to view PNG, or scan ASCII QR in logs.',
+    message:
+      'Install "qrcode" npm package to view PNG, or scan ASCII QR in logs.',
     qr: latestQrString,
   });
 });
@@ -182,6 +200,7 @@ async function connectToWhatsApp() {
       auth: state,
       markOnlineOnConnect: false,
       browser: Browsers.ubuntu('Firefox'),
+      syncFullHistory: false,
     });
 
     waSock.ev.on('connection.update', (update) => {
@@ -568,4 +587,5 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server is running on port ${PORT}`);
   connectToWhatsApp();
 });
+
 
