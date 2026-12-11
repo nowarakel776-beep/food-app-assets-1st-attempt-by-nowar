@@ -282,24 +282,43 @@ async function connectToWhatsApp() {
     const { state, saveCreds } =
       await useFirebaseAuthState(SESSION_DB_PATH);
 
-    // WhatsApp is currently rejecting Baileys' bundled WA Web revision with
-    // HTTP 405 (client_too_old). Resolve the live client revision before
-    // creating the socket. This function is exported by Baileys 6.7.24.
-    const versionResult = await fetchLatestWaWebVersion();
+    // Resolve the live WhatsApp Web revision when possible. The live endpoint
+    // can temporarily rate-limit requests (HTTP 429), so do not make a
+    // temporary lookup failure prevent the entire WhatsApp socket from
+    // starting. This fallback is the last known-good live version recorded
+    // by this project on 2026-12-11 (Render log: isLatest: true).
+    const lastKnownGoodWaWebVersion = [2, 3000, 1058448691];
+    let waWebVersion = lastKnownGoodWaWebVersion;
+    let versionSource = 'last-known-good fallback';
 
-    if (
-      !versionResult?.isLatest ||
-      !Array.isArray(versionResult.version) ||
-      versionResult.version.length !== 3 ||
-      !versionResult.version.every(Number.isInteger)
-    ) {
-      const reason = versionResult?.error?.message ||
-        'WhatsApp Web did not return a valid client revision';
-      throw new Error(`Could not resolve the live WhatsApp Web version: ${reason}`);
+    try {
+      const versionResult = await fetchLatestWaWebVersion();
+
+      if (
+        versionResult?.isLatest === true &&
+        Array.isArray(versionResult.version) &&
+        versionResult.version.length === 3 &&
+        versionResult.version.every(Number.isInteger)
+      ) {
+        waWebVersion = versionResult.version;
+        versionSource = 'live WhatsApp Web lookup';
+      } else {
+        const reason = versionResult?.error?.message ||
+          'lookup returned no verified latest version';
+        console.warn(
+          `Live WhatsApp Web version lookup unavailable (${reason}); using last known-good version ${waWebVersion.join('.')}.`
+        );
+      }
+    } catch (versionError) {
+      const reason = versionError?.message || String(versionError);
+      console.warn(
+        `Live WhatsApp Web version lookup failed (${reason}); using last known-good version ${waWebVersion.join('.')}.`
+      );
     }
 
-    const waWebVersion = versionResult.version;
-    console.log(`Using live WhatsApp Web version: ${waWebVersion.join('.')}`);
+    console.log(
+      `Using WhatsApp Web version: ${waWebVersion.join('.')} (source: ${versionSource})`
+    );
 
     const socket = makeWASocket({
       version: waWebVersion,
