@@ -61,7 +61,7 @@ initializeApp({
 });
 
 const SESSION_DB_PATH =
-  process.env.WHATSAPP_SESSION_PATH || 'tikram_whatsapp_session';
+  process.env.WHATSAPP_SESSION_PATH || 'tikram_whatsapp_session_v2';
 
 let waSock;
 let isWhatsAppReady = false;
@@ -79,159 +79,113 @@ const cleanPhoneNumber = (phone) => {
   return digits;
 };
 
-// Encode Firebase database path keys
+// Encode Firebase database path keys. Firebase does not allow several
+// characters in path segments, so encode BOTH the category and the key ID.
 const encodePathKey = (key) =>
   `p_${Buffer.from(String(key ?? ''), 'utf8').toString('base64url')}`;
-
-// Encode all nested Baileys keys
-function encodeFirebaseKeys(value) {
-  if (Array.isArray(value)) {
-    return value.map(encodeFirebaseKeys);
-  }
-
-  if (value !== null && typeof value === 'object') {
-    const result = {};
-
-    for (const [key, nestedValue] of Object.entries(value)) {
-      const encodedKey = `k_${Buffer.from(key, 'utf8').toString('base64url')}`;
-      result[encodedKey] = encodeFirebaseKeys(nestedValue);
-    }
-
-    return result;
-  }
-
-  return value;
-}
-
-// Decode all nested Baileys keys
-function decodeFirebaseKeys(value) {
-  if (Array.isArray(value)) {
-    return value.map(decodeFirebaseKeys);
-  }
-
-  if (value !== null && typeof value === 'object') {
-    const result = {};
-
-    for (const [key, nestedValue] of Object.entries(value)) {
-      if (!key.startsWith('k_')) {
-        throw new Error(
-          'Legacy WhatsApp session format detected. Delete the old WhatsApp session node in Firebase and scan a new QR code.'
-        );
-      }
-
-      const encoded = key.slice(2);
-      const decodedKey = Buffer.from(encoded, 'base64url').toString('utf8');
-
-      if (
-        Buffer.from(decodedKey, 'utf8').toString('base64url') !== encoded
-      ) {
-        throw new Error('Invalid encoded WhatsApp session key in Firebase.');
-      }
-
-      result[decodedKey] = decodeFirebaseKeys(nestedValue);
-    }
-
-    return result;
-  }
-
-  return value;
-}
 
 // ==========================================
 // FIREBASE AUTH STATE ADAPTER FOR BAILEYS
 // ==========================================
+//
+// Important: Baileys auth values are serialized as JSON STRINGS using
+// BufferJSON. Do not recursively rename properties inside these values.
+// This preserves Buffer/Uint8Array data and protobuf-shaped objects.
 
 async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
   const db = getDatabase();
   const ref = db.ref(dbPath);
-  const snapshot = await ref.once('value');
-  const data = snapshot.val() || {};
 
-  let creds = data.creds
-    ? JSON.parse(JSON.stringify(data.creds), BufferJSON.reviver)
-    : initAuthCreds();
+  const parseAuthValue = (raw, label) => {
+    if (raw === null || raw === undefined) return null;
 
-  const saveCreds = async () => {
-    const serializedCreds = JSON.parse(
-      JSON.stringify(creds, BufferJSON.replacer)
-    );
+    // The previous adapter stored nested objects. Do not silently interpret
+    // those as the new format: use a fresh session path instead.
+    if (typeof raw !== 'string') {
+      throw new Error(
+        `Incompatible legacy WhatsApp auth data at ${label}. ` +
+        `Use a new WHATSAPP_SESSION_PATH and pair WhatsApp again.`
+      );
+    }
 
-    await ref.child('creds').set(serializedCreds);
+    return JSON.parse(raw, BufferJSON.reviver);
+  };
+
+  const stringifyAuthValue = (value) =>
+    JSON.stringify(value, BufferJSON.replacer);
+
+  // Load credentials. A missing value means this is a fresh session.
+  const credsRaw = (await ref.child('creds').once('value')).val();
+  const creds = credsRaw == null
+    ? initAuthCreds()
+    : parseAuthValue(credsRaw, `${dbPath}/creds`);
+
+  // Serialize writes so rapid creds.update events cannot finish out of order.
+  let credsWriteQueue = Promise.resolve();
+
+  const saveCreds = () => {
+    const serialized = stringifyAuthValue(creds);
+    credsWriteQueue = credsWriteQueue
+      .catch((err) => {
+        console.error('Previous WhatsApp credentials write failed:', err);
+      })
+      .then(() => ref.child('creds').set(serialized));
+
+    return credsWriteQueue;
+  };
+
+  const keys = {
+    get: async (type, ids) => {
+      const result = {};
+
+      await Promise.all(ids.map(async (id) => {
+        const keyRef = ref
+          .child('keys')
+          .child(encodePathKey(type))
+          .child(encodePathKey(id));
+
+        const raw = (await keyRef.once('value')).val();
+        if (raw == null) return;
+
+        const value = parseAuthValue(
+          raw,
+          `${dbPath}/keys/${type}/${id}`
+        );
+
+        result[id] = type === 'app-state-sync-key'
+          ? proto.Message.AppStateSyncKeyData.fromObject(value)
+          : value;
+      }));
+
+      return result;
+    },
+
+    set: async (data) => {
+      const writes = [];
+
+      for (const [category, categoryValues] of Object.entries(data || {})) {
+        for (const [id, value] of Object.entries(categoryValues || {})) {
+          const keyRef = ref
+            .child('keys')
+            .child(encodePathKey(category))
+            .child(encodePathKey(id));
+
+          if (value === null || value === undefined) {
+            writes.push(keyRef.remove());
+          } else {
+            // Store one JSON string per key record. This avoids Firebase
+            // interpreting nested Baileys object fields as database paths.
+            writes.push(keyRef.set(stringifyAuthValue(value)));
+          }
+        }
+      }
+
+      await Promise.all(writes);
+    },
   };
 
   return {
-    state: {
-      creds,
-      keys: {
-        get: async (type, ids) => {
-          const safeCategory = encodePathKey(type);
-
-          const dataSnap = await ref
-            .child('keys')
-            .child(safeCategory)
-            .once('value');
-
-          const allKeys = dataSnap.val() || {};
-          const result = {};
-
-          for (const id of ids) {
-            const safeId = encodePathKey(id);
-            const storedValue = allKeys[safeId];
-
-            if (storedValue === undefined || storedValue === null) {
-              continue;
-            }
-
-            const decodedValue = decodeFirebaseKeys(storedValue);
-
-            const restoredValue = JSON.parse(
-              JSON.stringify(decodedValue),
-              BufferJSON.reviver
-            );
-
-            result[id] =
-              type === 'app-state-sync-key'
-                ? proto.Message.AppStateSyncKeyData.fromObject(restoredValue)
-                : restoredValue;
-          }
-
-          return result;
-        },
-
-        set: async (data) => {
-          const tasks = [];
-
-          for (const category of Object.keys(data)) {
-            const safeCategory = encodePathKey(category);
-
-            for (const id of Object.keys(data[category] || {})) {
-              const safeId = encodePathKey(id);
-              const value = data[category][id];
-
-              const keyRef = ref
-                .child('keys')
-                .child(safeCategory)
-                .child(safeId);
-
-              if (value === null || value === undefined) {
-                tasks.push(keyRef.remove());
-              } else {
-                const serialized = JSON.parse(
-                  JSON.stringify(value, BufferJSON.replacer)
-                );
-
-                tasks.push(
-                  keyRef.set(encodeFirebaseKeys(serialized))
-                );
-              }
-            }
-          }
-
-          await Promise.all(tasks);
-        },
-      },
-    },
-
+    state: { creds, keys },
     saveCreds,
   };
 }
