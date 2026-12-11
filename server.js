@@ -10,6 +10,7 @@ const {
   BufferJSON,
   proto,
 } = require('@whiskeysockets/baileys');
+const qrcode = require('qrcode-terminal');
 const { Boom } = require('@hapi/boom');
 const cors = require('cors');
 
@@ -31,12 +32,13 @@ initializeApp({
     'https://foodiehub-5919d-default-rtdb.firebaseio.com',
 });
 
-const SESSION_DB_PATH = process.env.WHATSAPP_SESSION_PATH || 'tikram_whatsapp_session';
+const SESSION_DB_PATH =
+  process.env.WHATSAPP_SESSION_PATH || 'tikram_whatsapp_session';
 
 let waSock;
 let isWhatsAppReady = false;
-let latestPairingCode = null;
-let pairingCodeRequested = false;
+let isConnecting = false;
+let latestQrString = null;
 
 // Helper to clean and normalize phone numbers (supports 09xxxxxxxx and +963xxxxxxxxx)
 const cleanPhoneNumber = (phone) => {
@@ -111,155 +113,113 @@ async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
 }
 
 // ==========================================
-// --- HEALTH & PAIRING STATUS ENDPOINTS ---
+// --- KEEP-ALIVE & STATUS ENDPOINT ---
 // ==========================================
 app.get('/', (req, res) => {
   res.status(200).json({
     status: 'online',
-    service: 'Tikram WhatsApp OTP & Notification Backend',
+    service: 'WhatsApp OTP & Notification Backend',
     whatsappReady: isWhatsAppReady,
-    isRegistered: Boolean(waSock?.authState?.creds?.registered),
+    hasPendingQr: Boolean(latestQrString),
     timestamp: new Date().toISOString(),
   });
 });
 
-// Optional endpoint to request or read a pairing code if not yet linked
-app.post('/api/whatsapp/request-pairing-code', async (req, res) => {
-  try {
-    const rawPhone = req.body?.phoneNumber || process.env.WHATSAPP_PAIRING_PHONE;
-    const digitsOnly = cleanPhoneNumber(rawPhone);
-
-    if (!digitsOnly) {
-      return res.status(400).json({
-        error:
-          'Provide phoneNumber in body or set WHATSAPP_PAIRING_PHONE (digits only with country code, e.g. 9639xxxxxxxx).',
-      });
-    }
-
-    if (!waSock) {
-      return res.status(503).json({ error: 'WhatsApp socket not initialized yet.' });
-    }
-
-    if (waSock.authState?.creds?.registered) {
-      return res.status(200).json({
-        success: true,
-        alreadyRegistered: true,
-        message: 'WhatsApp session is already linked and saved in Firebase RTDB.',
-      });
-    }
-
-    const code = await waSock.requestPairingCode(digitsOnly);
-    latestPairingCode = code;
-    console.log(`🔗 WhatsApp Pairing Code for ${digitsOnly}: ${code}`);
-
-    return res.status(200).json({
-      success: true,
-      pairingCode: code,
-      instructions:
-        'Open WhatsApp on your phone -> Linked Devices -> Link with phone number -> Enter this code.',
-    });
-  } catch (error) {
-    console.error('Error requesting pairing code:', error);
-    return res.status(500).json({ error: error.message });
-  }
-});
-
-// Initialize Baileys WhatsApp Connection with Pairing Code & Firebase Persistence
+// Initialize Baileys WhatsApp Connection with QR + Firebase RTDB Persistence
 async function connectToWhatsApp() {
+  if (isConnecting) return;
+  isConnecting = true;
   isWhatsAppReady = false;
-  pairingCodeRequested = false;
 
-  const { state, saveCreds } = await useFirebaseAuthState(SESSION_DB_PATH);
+  try {
+    const { state, saveCreds } = await useFirebaseAuthState(SESSION_DB_PATH);
 
-  waSock = makeWASocket({
-    auth: state,
-    markOnlineOnConnect: false,
-    browser: ['Tikram Server', 'FireFox', '1.0.0'],
-  });
+    waSock = makeWASocket({
+      printQRInTerminal: false,
+      auth: state,
+      markOnlineOnConnect: false,
+      browser: ['WhatsApp OTP Service', 'Firefox', '1.0.0'],
+    });
 
-  waSock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect, qr } = update;
+    waSock.ev.on('connection.update', (update) => {
+      const { connection, lastDisconnect, qr } = update;
 
-    // Request pairing code once when unregistered and socket is ready for linking
-    if (qr && !waSock.authState.creds.registered && !pairingCodeRequested) {
-      const pairingPhone = cleanPhoneNumber(process.env.WHATSAPP_PAIRING_PHONE);
-      if (pairingPhone) {
-        pairingCodeRequested = true;
-        try {
-          const code = await waSock.requestPairingCode(pairingPhone);
-          latestPairingCode = code;
-          console.log('==============================================');
-          console.log(`🔗 WhatsApp Pairing Code (${pairingPhone}): ${code}`);
+      if (qr) {
+        latestQrString = qr;
+        console.log(
+          '\n📱 Scan this QR code with your WhatsApp Business app (Linked Devices):'
+        );
+        qrcode.generate(qr, { small: true });
+      }
+
+      if (connection === 'close') {
+        isWhatsAppReady = false;
+        isConnecting = false;
+
+        const statusCode =
+          lastDisconnect?.error instanceof Boom
+            ? lastDisconnect.error.output?.statusCode
+            : lastDisconnect?.error?.output?.statusCode;
+
+        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+        console.log(
+          `WhatsApp connection closed (code: ${statusCode ?? 'unknown'}), reconnecting:`,
+          shouldReconnect
+        );
+
+        if (shouldReconnect) {
+          // Immediate retry on restartRequired (515), brief backoff otherwise
+          const delayMs =
+            statusCode === DisconnectReason.restartRequired ? 0 : 2000;
+          setTimeout(() => {
+            connectToWhatsApp();
+          }, delayMs);
+        } else {
+          latestQrString = null;
           console.log(
-            'Enter in WhatsApp: Linked Devices -> Link with phone number'
+            '❌ WhatsApp session was logged out. Delete the session node in Firebase RTDB to generate a fresh QR.'
           );
-          console.log('==============================================');
-        } catch (err) {
-          pairingCodeRequested = false;
-          console.error('Failed to generate WhatsApp pairing code:', err.message);
         }
-      } else {
+      } else if (connection === 'open') {
+        latestQrString = null;
+        isConnecting = false;
         console.log(
-          '⚠️ Unregistered session: set WHATSAPP_PAIRING_PHONE (e.g. 9639xxxxxxxx) or POST /api/whatsapp/request-pairing-code to generate a linking code.'
+          '✅ WhatsApp Business connected! Session & keys are persisted in Firebase RTDB.'
         );
-      }
-    }
-
-    if (connection === 'close') {
-      isWhatsAppReady = false;
-      pairingCodeRequested = false;
-
-      const statusCode = lastDisconnect?.error instanceof Boom
-        ? lastDisconnect.error.output?.statusCode
-        : lastDisconnect?.error?.output?.statusCode;
-
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-      console.log(
-        `Connection closed (code: ${statusCode ?? 'unknown'}), reconnecting:`,
-        shouldReconnect
-      );
-
-      if (shouldReconnect) {
-        // Reconnect immediately on restartRequired (515) or transient disconnect
-        const delayMs = statusCode === DisconnectReason.restartRequired ? 0 : 1500;
         setTimeout(() => {
-          connectToWhatsApp();
-        }, delayMs);
-      } else {
-        console.log(
-          '❌ Logged out of WhatsApp. Clear session in Firebase RTDB and re-link with a new pairing code.'
-        );
+          isWhatsAppReady = true;
+        }, 3000);
       }
-    } else if (connection === 'open') {
-      latestPairingCode = null;
-      console.log('✅ WhatsApp bot connected and session saved in Firebase RTDB!');
-      setTimeout(() => {
-        isWhatsAppReady = true;
-      }, 3000);
-    }
-  });
+    });
 
-  // Persist credential updates and keys to Firebase Realtime Database
-  waSock.ev.on('creds.update', async () => {
-    await saveCreds();
-  });
+    // Save updated credentials and Signal/session keys to Firebase RTDB
+    waSock.ev.on('creds.update', async () => {
+      await saveCreds();
+    });
 
-  // Silent/unmonitored notice for inbound replies from users
-  waSock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type === 'notify') {
-      const incomingMsg = messages[0];
-      if (!incomingMsg.key.fromMe && incomingMsg.message) {
-        const senderJid = incomingMsg.key.remoteJid;
-        await waSock.sendMessage(
-          senderJid,
-          {
-            text: '⚠️ This is an automated notification channel. Please enter your verification code inside the app. Replies are unmonitored.',
-          },
-          { quoted: incomingMsg }
-        );
+    // Silent/unmonitored notice for inbound replies from users
+    waSock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type === 'notify') {
+        const incomingMsg = messages[0];
+        if (!incomingMsg.key.fromMe && incomingMsg.message) {
+          const senderJid = incomingMsg.key.remoteJid;
+          await waSock.sendMessage(
+            senderJid,
+            {
+              text: '⚠️ This is an automated notification channel. Please enter your verification code inside the app. Replies are unmonitored.',
+            },
+            { quoted: incomingMsg }
+          );
+        }
       }
-    }
-  });
+    });
+  } catch (err) {
+    isConnecting = false;
+    console.error('Error initializing WhatsApp socket:', err);
+    setTimeout(() => {
+      connectToWhatsApp();
+    }, 3000);
+  }
 }
 
 // ==========================================
@@ -279,7 +239,8 @@ app.post('/api/auth/send-otp', async (req, res) => {
 
     if (!waSock || !isWhatsAppReady) {
       return res.status(503).json({
-        error: 'WhatsApp bot is still syncing. Please try again in 5 seconds.',
+        error:
+          'WhatsApp bot is still syncing after wake-up. Please try again in 5 seconds.',
       });
     }
 
@@ -378,7 +339,7 @@ app.post('/api/auth/verify-otp', async (req, res) => {
 });
 
 // ==========================================
-// --- EXISTING NOTIFICATION ENDPOINTS ---
+// --- NOTIFICATION ENDPOINTS ---
 // ==========================================
 
 app.post('/send-notification', async (req, res) => {
