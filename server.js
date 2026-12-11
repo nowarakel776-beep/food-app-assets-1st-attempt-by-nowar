@@ -444,8 +444,25 @@ app.post('/api/auth/send-otp', async (req, res) => {
     });
 
     try {
+      // Resolve the WhatsApp JID first instead of assuming every number
+      // uses the @s.whatsapp.net address format.
+      const recipientNumber = cleanNumber.replace(/\D/g, '');
+
+      console.log('Checking WhatsApp recipient...');
+
+      const [recipient] = await waSock.onWhatsApp(recipientNumber);
+
+      console.log('Recipient lookup:', {
+        exists: recipient?.exists,
+        hasJid: Boolean(recipient?.jid),
+      });
+
+      if (!recipient?.exists || !recipient?.jid) {
+        throw new Error('Recipient is not registered on WhatsApp');
+      }
+
       await waSock.sendMessage(
-        `${cleanNumber}@s.whatsapp.net`,
+        recipient.jid,
         {
           text: `Your verification code is: *${otpCode}*\n\nValid for 3 minutes. Do not share this code with anyone.`,
         }
