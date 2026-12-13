@@ -3,7 +3,15 @@ const { initializeApp, cert } = require('firebase-admin/app');
 const { getMessaging } = require('firebase-admin/messaging');
 const { getDatabase } = require('firebase-admin/database');
 const { getAuth } = require('firebase-admin/auth');
-const { default: makeWASocket, DisconnectReason, initAuthCreds, BufferJSON, proto } = require('@whiskeysockets/baileys');
+const {
+  default: makeWASocket,
+  DisconnectReason,
+  initAuthCreds,
+  BufferJSON,
+  proto,
+  fetchLatestBaileysVersion,
+  Browsers,
+} = require('@whiskeysockets/baileys');
 const qrcode = require('qrcode-terminal');
 const { Boom } = require('@hapi/boom');
 const cors = require('cors');
@@ -17,41 +25,78 @@ initializeApp({
   credential: cert({
     projectId: process.env.FIREBASE_PROJECT_ID,
     clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-    privateKey: process.env.FIREBASE_PRIVATE_KEY ? process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n') : undefined,
+    privateKey: process.env.FIREBASE_PRIVATE_KEY
+      ? process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n')
+      : undefined,
   }),
-  databaseURL: "https://foodiehub-5919d-default-rtdb.firebaseio.com"
+  databaseURL:
+    process.env.FIREBASE_DATABASE_URL ||
+    'https://foodiehub-5919d-default-rtdb.firebaseio.com',
 });
+
+const SESSION_DB_PATH =
+  process.env.WHATSAPP_SESSION_PATH || 'tikram_whatsapp_session';
 
 let waSock;
 let isWhatsAppReady = false;
+let isConnecting = false;
+let hasSavedCreds = false;
+
+// Helper to clean and normalize phone numbers (supports 09xxxxxxxx and +963xxxxxxxxx)
+const cleanPhoneNumber = (phone) => {
+  const digits = String(phone ?? '').replace(/[^0-9]/g, '');
+  if (/^09\d{8}$/.test(digits)) {
+    return `963${digits.slice(1)}`;
+  }
+  return digits;
+};
+
+// Firebase RTDB forbids '.', '#', '$', '[', and ']' in path segments
+const sanitizeKey = (key) =>
+  String(key ?? '')
+    .replace(/[.#$\[\]]/g, '_')
+    .trim();
 
 // ==========================================
 // --- FIREBASE AUTH STATE ADAPTER FOR BAILEYS ---
 // ==========================================
-async function useFirebaseAuthState(dbPath = 'whatsapp_auth_session') {
+async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
   const db = getDatabase();
   const ref = db.ref(dbPath);
 
   const snapshot = await ref.once('value');
   const data = snapshot.val() || {};
 
-  let creds = data.creds ? JSON.parse(JSON.stringify(data.creds), BufferJSON.reviver) : initAuthCreds();
+  const credsFound = Boolean(data.creds);
+  let creds = credsFound
+    ? JSON.parse(JSON.stringify(data.creds), BufferJSON.reviver)
+    : initAuthCreds();
 
   const saveCreds = async () => {
-    const serializedCreds = JSON.parse(JSON.stringify(creds, BufferJSON.replacer));
+    const serializedCreds = JSON.parse(
+      JSON.stringify(creds, BufferJSON.replacer)
+    );
     await ref.child('creds').set(serializedCreds);
   };
 
   return {
+    credsFound,
     state: {
       creds,
       keys: {
         get: async (type, ids) => {
-          const dataSnap = await ref.child('keys').child(type).once('value');
+          const safeCategory = sanitizeKey(type);
+          if (!safeCategory) return {};
+          const dataSnap = await ref
+            .child('keys')
+            .child(safeCategory)
+            .once('value');
           const allKeys = dataSnap.val() || {};
           const obj = {};
           for (const id of ids) {
-            let value = allKeys[id];
+            const safeId = sanitizeKey(id);
+            if (!safeId) continue;
+            let value = allKeys[safeId] ?? allKeys[id];
             if (value) {
               if (type === 'app-state-sync-key') {
                 value = proto.Message.AppStateSyncKeyData.fromObject(value);
@@ -64,95 +109,161 @@ async function useFirebaseAuthState(dbPath = 'whatsapp_auth_session') {
         set: async (data) => {
           const tasks = [];
           for (const category of Object.keys(data)) {
+            const safeCategory = sanitizeKey(category);
+            if (!safeCategory) continue;
             for (const id of Object.keys(data[category])) {
+              const safeId = sanitizeKey(id);
+              if (!safeId) continue;
               const value = data[category][id];
-              const path = ref.child('keys').child(category).child(id);
+              const path = ref.child('keys').child(safeCategory).child(safeId);
               if (value) {
-                tasks.push(path.set(JSON.parse(JSON.stringify(value, BufferJSON.replacer))));
+                tasks.push(
+                  path.set(JSON.parse(JSON.stringify(value, BufferJSON.replacer)))
+                );
               } else {
                 tasks.push(path.remove());
               }
             }
           }
           await Promise.all(tasks);
-        }
-      }
+        },
+      },
     },
-    saveCreds
+    saveCreds,
   };
 }
 
 // ==========================================
-// --- KEEP-ALIVE ENDPOINT (For GitHub Actions) ---
+// --- KEEP-ALIVE & STATUS ENDPOINT ---
 // ==========================================
 app.get('/', (req, res) => {
   res.status(200).json({
     status: 'online',
     service: 'Tikram WhatsApp OTP & Notification Backend',
     whatsappReady: isWhatsAppReady,
-    timestamp: new Date().toISOString()
+    sessionFoundInRtdb: hasSavedCreds,
+    sessionPath: SESSION_DB_PATH,
+    timestamp: new Date().toISOString(),
   });
 });
 
-// Initialize Baileys WhatsApp Connection with Firebase Persistence
+// Initialize Baileys WhatsApp Connection with Firebase RTDB Persistence
 async function connectToWhatsApp() {
+  if (isConnecting) return;
+  isConnecting = true;
   isWhatsAppReady = false;
-  const { state, saveCreds } = await useFirebaseAuthState('tikram_whatsapp_session');
 
-  waSock = makeWASocket({
-    printQRInTerminal: false,
-    auth: state,
-    markOnlineOnConnect: false,
-    browser: ['Tikram Server', 'FireFox', '1.0.0']
-  });
+  try {
+    const { credsFound, state, saveCreds } =
+      await useFirebaseAuthState(SESSION_DB_PATH);
+    hasSavedCreds = credsFound;
 
-  waSock.ev.on('connection.update', (update) => {
-    const { connection, lastDisconnect, qr } = update;
-
-    if (qr) {
-      console.log('Scan this QR code with your WhatsApp Business app:');
-      qrcode.generate(qr, { small: true });
+    if (credsFound) {
+      console.log(
+        `🔄 Found saved WhatsApp creds & keys in RTDB (${SESSION_DB_PATH}). Restoring session...`
+      );
+    } else {
+      console.log(
+        `🆕 No saved WhatsApp creds found in RTDB (${SESSION_DB_PATH}). Generating QR code for linking...`
+      );
     }
 
-    if (connection === 'close') {
-      isWhatsAppReady = false;
-      const shouldReconnect = (lastDisconnect?.error instanceof Boom)?.output?.statusCode !== DisconnectReason.loggedOut;
-      console.log('Connection closed, reconnecting:', shouldReconnect);
-      if (shouldReconnect) {
-        connectToWhatsApp();
+    const { version, isLatest } = await fetchLatestBaileysVersion();
+    console.log(
+      `Using WA Web version: ${version.join('.')} (isLatest: ${isLatest})`
+    );
+
+    waSock = makeWASocket({
+      version,
+      printQRInTerminal: false,
+      auth: state,
+      markOnlineOnConnect: false,
+      browser: Browsers.ubuntu('Firefox'),
+      syncFullHistory: false,
+    });
+
+    waSock.ev.on('connection.update', (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        console.log(
+          '\n📱 Scan this QR code with your WhatsApp Business app (Linked Devices):'
+        );
+        qrcode.generate(qr, { small: true });
       }
-    } else if (connection === 'open') {
-      console.log('✅ WhatsApp bot connected successfully!');
-      setTimeout(() => {
-        isWhatsAppReady = true;
-      }, 3000);
-    }
-  });
 
-  waSock.ev.on('creds.update', saveCreds);
+      if (connection === 'close') {
+        isWhatsAppReady = false;
+        isConnecting = false;
 
-  // Silent/unmonitored notice for inbound replies from users
-  waSock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type === 'notify') {
-      const incomingMsg = messages[0];
-      if (!incomingMsg.key.fromMe && incomingMsg.message) {
-        const senderJid = incomingMsg.key.remoteJid;
-        await waSock.sendMessage(senderJid, { 
-          text: "⚠️ This is an automated notification channel. Please enter your verification code inside the app. Replies are unmonitored." 
-        }, { quoted: incomingMsg });
+        const statusCode =
+          lastDisconnect?.error instanceof Boom
+            ? lastDisconnect.error.output?.statusCode
+            : lastDisconnect?.error?.output?.statusCode;
+
+        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+        console.log(
+          `Connection closed (code: ${statusCode ?? 'unknown'}), reconnecting:`,
+          shouldReconnect
+        );
+
+        if (shouldReconnect) {
+          const delayMs =
+            statusCode === DisconnectReason.restartRequired
+              ? 0
+              : statusCode === 405
+              ? 10000
+              : 2000;
+          setTimeout(() => {
+            connectToWhatsApp();
+          }, delayMs);
+        } else {
+          hasSavedCreds = false;
+          console.log(
+            `❌ Session logged out. Delete "${SESSION_DB_PATH}" in RTDB and redeploy to scan a new QR code.`
+          );
+        }
+      } else if (connection === 'open') {
+        hasSavedCreds = true;
+        isConnecting = false;
+        console.log(
+          `✅ WhatsApp bot connected! Session & keys stored in RTDB at "${SESSION_DB_PATH}".`
+        );
+        setTimeout(() => {
+          isWhatsAppReady = true;
+        }, 3000);
       }
-    }
-  });
-}
+    });
 
-// Helper to clean and normalize phone numbers (supports 09xxxxxxxx and +963xxxxxxxxx)
-const cleanPhoneNumber = (phone) => {
-  const digits = String(phone ?? '').replace(/[^0-9]/g, '');
-  if (/^09\d{8}$/.test(digits)) {
-    return `963${digits.slice(1)}`;
+    // Save updated credentials and Signal/session keys to Firebase RTDB
+    waSock.ev.on('creds.update', async () => {
+      await saveCreds();
+    });
+
+    // Silent/unmonitored notice for inbound replies from users
+    waSock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type === 'notify') {
+        const incomingMsg = messages[0];
+        if (!incomingMsg.key.fromMe && incomingMsg.message) {
+          const senderJid = incomingMsg.key.remoteJid;
+          await waSock.sendMessage(
+            senderJid,
+            {
+              text: '⚠️ This is an automated notification channel. Please enter your verification code inside the app. Replies are unmonitored.',
+            },
+            { quoted: incomingMsg }
+          );
+        }
+      }
+    });
+  } catch (err) {
+    isConnecting = false;
+    console.error('Error connecting to WhatsApp:', err);
+    setTimeout(() => {
+      connectToWhatsApp();
+    }, 5000);
   }
-  return digits;
-};
+}
 
 // ==========================================
 // --- WHATSAPP OTP & AUTHENTICATION ROUTES ---
@@ -162,19 +273,28 @@ const cleanPhoneNumber = (phone) => {
 app.post('/api/auth/send-otp', async (req, res) => {
   try {
     const { phoneNumber } = req.body;
-    if (!phoneNumber) return res.status(400).json({ error: 'Phone number is required' });
+    if (!phoneNumber) {
+      return res.status(400).json({ error: 'Phone number is required' });
+    }
 
     const cleanNumber = cleanPhoneNumber(phoneNumber);
     const rtdb = getDatabase();
 
     if (!waSock || !isWhatsAppReady) {
-      return res.status(503).json({ error: 'WhatsApp bot is still syncing. Please try again in 5 seconds.' });
+      return res.status(503).json({
+        error:
+          'WhatsApp bot is still syncing. Please try again in 5 seconds.',
+      });
     }
 
     try {
-      const blacklistSnap = await rtdb.ref(`blacklisted_phones/${cleanNumber}`).once('value');
+      const blacklistSnap = await rtdb
+        .ref(`blacklisted_phones/${cleanNumber}`)
+        .once('value');
       if (blacklistSnap.exists()) {
-        return res.status(403).json({ error: 'This phone number has been suspended.' });
+        return res
+          .status(403)
+          .json({ error: 'This phone number has been suspended.' });
       }
     } catch (ruleErr) {
       console.log('Skipping blacklist check:', ruleErr.message);
@@ -190,14 +310,18 @@ app.post('/api/auth/send-otp', async (req, res) => {
 
     const recipientJid = `${cleanNumber}@s.whatsapp.net`;
 
-    await waSock.sendMessage(recipientJid, { 
-      text: `Your verification code is: *${otpCode}*\n\nValid for 3 minutes.` 
+    await waSock.sendMessage(recipientJid, {
+      text: `Your verification code is: *${otpCode}*\n\nValid for 3 minutes.`,
     });
 
-    res.status(200).json({ success: true, message: 'OTP sent successfully via WhatsApp' });
+    res
+      .status(200)
+      .json({ success: true, message: 'OTP sent successfully via WhatsApp' });
   } catch (error) {
     console.error('Error sending OTP:', error);
-    res.status(500).json({ error: 'Internal server error: ' + error.message });
+    res
+      .status(500)
+      .json({ error: 'Internal server error: ' + error.message });
   }
 });
 
@@ -205,7 +329,11 @@ app.post('/api/auth/send-otp', async (req, res) => {
 app.post('/api/auth/verify-otp', async (req, res) => {
   try {
     const { phoneNumber, code } = req.body;
-    if (!phoneNumber || !code) return res.status(400).json({ error: 'Phone number and code are required' });
+    if (!phoneNumber || !code) {
+      return res
+        .status(400)
+        .json({ error: 'Phone number and code are required' });
+    }
 
     const cleanNumber = cleanPhoneNumber(phoneNumber);
     const formattedPhone = `+${cleanNumber}`;
@@ -220,7 +348,9 @@ app.post('/api/auth/verify-otp', async (req, res) => {
 
     const otpData = otpSnap.val();
     if (otpData.code !== code || Date.now() > otpData.expiresAt) {
-      return res.status(400).json({ error: 'Invalid or expired verification code' });
+      return res
+        .status(400)
+        .json({ error: 'Invalid or expired verification code' });
     }
 
     await otpRef.remove();
@@ -229,9 +359,11 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     try {
       const userRecord = await getAuth().getUserByPhoneNumber(formattedPhone);
       uid = userRecord.uid;
-      
+
       if (userRecord.disabled) {
-        return res.status(403).json({ error: 'This account has been suspended.' });
+        return res
+          .status(403)
+          .json({ error: 'This account has been suspended.' });
       }
     } catch (e) {
       const newUserRecord = await getAuth().createUser({
@@ -286,7 +418,9 @@ app.post('/send-order-notification', async (req, res) => {
       return res.status(400).json({ error: 'Missing restaurantId' });
     }
 
-    const snapshot = await getDatabase().ref(`restaurants/${restaurantId}/fcmToken`).once('value');
+    const snapshot = await getDatabase()
+      .ref(`restaurants/${restaurantId}/fcmToken`)
+      .once('value');
     const fcmToken = snapshot.val();
 
     if (!fcmToken) {
@@ -321,7 +455,9 @@ app.post('/send-driver-notification', async (req, res) => {
       return res.status(400).json({ error: 'Missing driverId' });
     }
 
-    const snapshot = await getDatabase().ref(`users/${driverId}/fcmToken`).once('value');
+    const snapshot = await getDatabase()
+      .ref(`users/${driverId}/fcmToken`)
+      .once('value');
     const fcmToken = snapshot.val();
 
     if (!fcmToken) {
@@ -356,7 +492,9 @@ app.post('/send-customer-notification', async (req, res) => {
       return res.status(400).json({ error: 'Missing customerId' });
     }
 
-    const snapshot = await getDatabase().ref(`users/${customerId}/fcmToken`).once('value');
+    const snapshot = await getDatabase()
+      .ref(`users/${customerId}/fcmToken`)
+      .once('value');
     const fcmToken = snapshot.val();
 
     if (!fcmToken) {
@@ -392,7 +530,9 @@ app.post('/send-restaurant-cancellation-notification', async (req, res) => {
       return res.status(400).json({ error: 'Missing restaurantId' });
     }
 
-    const snapshot = await getDatabase().ref(`restaurants/${restaurantId}/fcmToken`).once('value');
+    const snapshot = await getDatabase()
+      .ref(`restaurants/${restaurantId}/fcmToken`)
+      .once('value');
     const fcmToken = snapshot.val();
 
     if (!fcmToken) {
@@ -423,6 +563,6 @@ app.post('/send-restaurant-cancellation-notification', async (req, res) => {
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server is running on port ${PORT}`);
-  connectToWhatsApp(); // Initialize WhatsApp connection on server boot
+  connectToWhatsApp();
 });
 
