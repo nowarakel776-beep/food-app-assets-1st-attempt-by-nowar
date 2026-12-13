@@ -27,7 +27,7 @@ initializeApp({
       ? process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n').replace(/\n/g, '\n') 
       : undefined,
   }),
-  databaseURL: "https://firebaseio.com"
+  databaseURL: "https://foodiehub-5919d-default-rtdb.firebaseio.com/"
 });
 
 let waSock;
