@@ -3,7 +3,9 @@ const { initializeApp, cert } = require('firebase-admin/app');
 const { getMessaging } = require('firebase-admin/messaging');
 const { getDatabase } = require('firebase-admin/database');
 const { getAuth } = require('firebase-admin/auth');
-const { default: makeWASocket, DisconnectReason, initAuthCreds, BufferJSON, proto, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
+const fs = require('fs');
+const path = require('path');
 const qrcodeTerminal = require('qrcode-terminal'); 
 const QRCodeImage = require('qrcode');
 const { Boom } = require('@hapi/boom');
@@ -43,85 +45,17 @@ initializeApp({
 let waSock;
 let isWhatsAppReady = false;
 
-// Helper to escape characters that Firebase Realtime Database rejects (., $, #, [, ])
-const sanitizeKey = (key) => {
-  if (typeof key !== 'string') return key;
-  return key
-    .replace(/\./g, '_dot_')
-    .replace(/\#/g, '_hash_')
-    .replace(/\$/g, '_dollar_')
-    .replace(/\[/g, '_open_')
-    .replace(/\]/g, '_close_');
-};
+// WhatsApp authentication is stored on the Render persistent disk, NOT in RTDB.
+// In Render, attach a persistent disk mounted at /var/data and set:
+// WHATSAPP_AUTH_DIR=/var/data/whatsapp_auth
+const WHATSAPP_AUTH_DIR = path.resolve(
+  process.env.WHATSAPP_AUTH_DIR || '/var/data/whatsapp_auth'
+);
 
-// Helper to restore keys back to their original form when loading them into Baileys
-const desanitizeKey = (key) => {
-  if (typeof key !== 'string') return key;
-  return key
-    .replace(/_dot_/g, '.')
-    .replace(/_hash_/g, '#')
-    .replace(/_dollar_/g, '$')
-    .replace(/_open_/g, '[')
-    .replace(/_close_/g, ']');
-};
-
-// Firebase Authentication State Mapping Adapter with integrated safe path conversion
-async function useFirebaseAuthState(dbPath = 'whatsapp_auth_session') {
-  const db = getDatabase();
-  const ref = db.ref(dbPath);
-
-  const snapshot = await ref.once('value');
-  const data = snapshot.val() || {};
-
-  let creds = data.creds ? JSON.parse(JSON.stringify(data.creds), BufferJSON.reviver) : initAuthCreds();
-
-  const saveCreds = async () => {
-    const serializedCreds = JSON.parse(JSON.stringify(creds, BufferJSON.replacer));
-    await ref.child('creds').set(serializedCreds);
-  };
-
-  return {
-    state: {
-      creds,
-      keys: {
-        get: async (type, ids) => {
-          const cleanType = sanitizeKey(type);
-          const dataSnap = await ref.child('keys').child(cleanType).once('value');
-          const allKeys = dataSnap.val() || {};
-          const obj = {};
-          for (const id of ids) {
-            const cleanId = sanitizeKey(id);
-            let value = allKeys[cleanId];
-            if (value) {
-              if (type === 'app-state-sync-key') {
-                value = proto.Message.AppStateSyncKeyData.fromObject(value);
-              }
-              obj[id] = JSON.parse(JSON.stringify(value), BufferJSON.reviver);
-            }
-          }
-          return obj;
-        },
-        set: async (data) => {
-          const tasks = [];
-          for (const category of Object.keys(data)) {
-            const cleanCategory = sanitizeKey(category);
-            for (const id of Object.keys(data[category])) {
-              const cleanId = sanitizeKey(id);
-              const value = data[category][id];
-              const path = ref.child('keys').child(cleanCategory).child(cleanId);
-              if (value) {
-                tasks.push(path.set(JSON.parse(JSON.stringify(value, BufferJSON.replacer))));
-              } else {
-                tasks.push(path.remove());
-              }
-            }
-          }
-          await Promise.all(tasks);
-        }
-      }
-    },
-    saveCreds
-  };
+async function loadWhatsAppAuthState() {
+  fs.mkdirSync(WHATSAPP_AUTH_DIR, { recursive: true });
+  console.log(`Loading WhatsApp authentication from local disk: ${WHATSAPP_AUTH_DIR}`);
+  return useMultiFileAuthState(WHATSAPP_AUTH_DIR);
 }
 
 // Global server system uptime health check route
@@ -158,7 +92,7 @@ app.get('/qrcode', (req, res) => {
 // Initialize Socket Connection Pipeline
 async function connectToWhatsApp() {
   isWhatsAppReady = false;
-  const { state, saveCreds } = await useFirebaseAuthState('tikram_whatsapp_session');
+  const { state, saveCreds } = await loadWhatsAppAuthState();
 
   let version = [2, 3000, 1015901307]; 
   try {
