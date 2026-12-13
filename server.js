@@ -3,7 +3,8 @@ const { initializeApp, cert } = require('firebase-admin/app');
 const { getMessaging } = require('firebase-admin/messaging');
 const { getDatabase } = require('firebase-admin/database');
 const { getAuth } = require('firebase-admin/auth');
-const { default: makeWASocket, DisconnectReason, initAuthCreds, BufferJSON, proto, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
+// Highlight: Removed old custom storage utilities and imported standard useMultiFileAuthState
+const { default: makeWASocket, DisconnectReason, BufferJSON, proto, fetchLatestBaileysVersion, useMultiFileAuthState } = require('@whiskeysockets/baileys');
 const qrcodeTerminal = require('qrcode-terminal'); 
 const QRCodeImage = require('qrcode');
 const { Boom } = require('@hapi/boom');
@@ -30,99 +31,18 @@ const parsePrivateKey = (key) => {
   return key.replace(/\\n/g, '\n').replace(/\n/g, '\n');
 };
 
-// Initialize Firebase Admin SDK
+// Initialize Firebase Admin SDK (Only used for Auth, FCM, and normal business database items)
 initializeApp({
   credential: cert({
     projectId: process.env.FIREBASE_PROJECT_ID,
     clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
     privateKey: parsePrivateKey(process.env.FIREBASE_PRIVATE_KEY),
   }),
-  databaseURL: "https://foodiehub-5919d-default-rtdb.firebaseio.com/"
+  databaseURL: "https://firebaseio.com"
 });
 
 let waSock;
 let isWhatsAppReady = false;
-
-// Helper to escape characters that Firebase Realtime Database rejects (., $, #, [, ])
-const sanitizeKey = (key) => {
-  if (typeof key !== 'string') return key;
-  return key
-    .replace(/\./g, '_dot_')
-    .replace(/\#/g, '_hash_')
-    .replace(/\$/g, '_dollar_')
-    .replace(/\[/g, '_open_')
-    .replace(/\]/g, '_close_');
-};
-
-// Helper to restore keys back to their original form when loading them into Baileys
-const desanitizeKey = (key) => {
-  if (typeof key !== 'string') return key;
-  return key
-    .replace(/_dot_/g, '.')
-    .replace(/_hash_/g, '#')
-    .replace(/_dollar_/g, '$')
-    .replace(/_open_/g, '[')
-    .replace(/_close_/g, ']');
-};
-
-// Firebase Authentication State Mapping Adapter with integrated safe path conversion
-async function useFirebaseAuthState(dbPath = 'whatsapp_auth_session') {
-  const db = getDatabase();
-  const ref = db.ref(dbPath);
-
-  const snapshot = await ref.once('value');
-  const data = snapshot.val() || {};
-
-  let creds = data.creds ? JSON.parse(JSON.stringify(data.creds), BufferJSON.reviver) : initAuthCreds();
-
-  const saveCreds = async () => {
-    const serializedCreds = JSON.parse(JSON.stringify(creds, BufferJSON.replacer));
-    await ref.child('creds').set(serializedCreds);
-  };
-
-  return {
-    state: {
-      creds,
-      keys: {
-        get: async (type, ids) => {
-          const cleanType = sanitizeKey(type);
-          const dataSnap = await ref.child('keys').child(cleanType).once('value');
-          const allKeys = dataSnap.val() || {};
-          const obj = {};
-          for (const id of ids) {
-            const cleanId = sanitizeKey(id);
-            let value = allKeys[cleanId];
-            if (value) {
-              if (type === 'app-state-sync-key') {
-                value = proto.Message.AppStateSyncKeyData.fromObject(value);
-              }
-              obj[id] = JSON.parse(JSON.stringify(value), BufferJSON.reviver);
-            }
-          }
-          return obj;
-        },
-        set: async (data) => {
-          const tasks = [];
-          for (const category of Object.keys(data)) {
-            const cleanCategory = sanitizeKey(category);
-            for (const id of Object.keys(data[category])) {
-              const cleanId = sanitizeKey(id);
-              const value = data[category][id];
-              const path = ref.child('keys').child(cleanCategory).child(cleanId);
-              if (value) {
-                tasks.push(path.set(JSON.parse(JSON.stringify(value, BufferJSON.replacer))));
-              } else {
-                tasks.push(path.remove());
-              }
-            }
-          }
-          await Promise.all(tasks);
-        }
-      }
-    },
-    saveCreds
-  };
-}
 
 // Global server system uptime health check route
 app.get('/', (req, res) => {
@@ -158,9 +78,12 @@ app.get('/qrcode', (req, res) => {
 // Initialize Socket Connection Pipeline
 async function connectToWhatsApp() {
   isWhatsAppReady = false;
-  const { state, saveCreds } = await useFirebaseAuthState('tikram_whatsapp_session');
+  
+  // Highlight: Switched from using Firebase RTDB storage to flat file system directory inside your container.
+  // This solves the formatting issues with keys like "33179410923771.0" entirely.
+  const { state, saveCreds } = await useMultiFileAuthState('whatsapp_auth_session');
 
-  let version = [2, 3000, 1015901307]; 
+  let version =; 
   try {
     const latest = await fetchLatestBaileysVersion();
     version = latest.version;
@@ -361,99 +284,86 @@ app.post('/send-order-notification', async (req, res) => {
       token: fcmToken,
       notification: {
         title: 'تم استلام طلب جديد! 🍔',
-        body: `الطلب رقم #${orderId || ''} تم وضعه من قبل ${customerName || 'زبون'}.`,
-      },
-      data: { orderId: orderId || '', click_action: 'FLUTTER_NOTIFICATION_CLICK' },
-    };
-
-    const response = await getMessaging().send(message);
-    res.status(200).json({ success: true, messageId: response });
-  } catch (error) {
-    console.error('Error sending order notification:', error);
-    res.status(500).json({ error: error.message });
-  }
+يُرجى استخدام الرمز البرمجي بحذر.
+body: الطلب رقم #${orderId || ''} تم وضعه من قبل ${customerName || 'زبون'}.,
+},
+data: { orderId: orderId || '', click_action: 'FLUTTER_NOTIFICATION_CLICK' },
+};
+const response = await getMessaging().send(message);
+res.status(200).json({ success: true, messageId: response });
+} catch (error) {
+console.error('Error sending order notification:', error);
+res.status(500).json({ error: error.message });
+}
 });
-
 app.post('/send-driver-notification', async (req, res) => {
-  try {
-    const { driverId, orderId, restaurantName } = req.body;
-    if (!driverId) return res.status(400).json({ error: 'Missing driverId' });
-
-    const snapshot = await getDatabase().ref(`users/${driverId}/fcmToken`).once('value');
-    const fcmToken = snapshot.val();
-    if (!fcmToken) return res.status(404).json({ error: 'Driver FCM token not found' });
-
-    const message = {
-      token: fcmToken,
-      notification: {
-        title: 'لديك مهمة جديدة! 🚚',
-        body: `لديك طلب في ${restaurantName || 'مطعم'}.`,
-      },
-      data: { orderId: orderId || '', click_action: 'FLUTTER_NOTIFICATION_CLICK' },
-    };
-
-    const response = await getMessaging().send(message);
-    res.status(200).json({ success: true, messageId: response });
-  } catch (error) {
-    console.error('Error sending driver notification:', error);
-    res.status(500).json({ error: error.message });
-  }
+try {
+const { driverId, orderId, restaurantName } = req.body;
+if (!driverId) return res.status(400).json({ error: 'Missing driverId' });
+const snapshot = await getDatabase().ref(users/${driverId}/fcmToken).once('value');
+const fcmToken = snapshot.val();
+if (!fcmToken) return res.status(404).json({ error: 'Driver FCM token not found' });
+const message = {
+token: fcmToken,
+notification: {
+title: 'لديك مهمة جديدة! 🚚',
+body: لديك طلب في ${restaurantName || 'مطعم'}.,
+},
+data: { orderId: orderId || '', click_action: 'FLUTTER_NOTIFICATION_CLICK' },
+};
+const response = await getMessaging().send(message);
+res.status(200).json({ success: true, messageId: response });
+} catch (error) {
+console.error('Error sending driver notification:', error);
+res.status(500).json({ error: error.message });
+}
 });
-
 app.post('/send-customer-notification', async (req, res) => {
-  try {
-    const { customerId, orderId, reason } = req.body;
-    if (!customerId) return res.status(400).json({ error: 'Missing customerId' });
-
-    const snapshot = await getDatabase().ref(`users/${customerId}/fcmToken`).once('value');
-    const fcmToken = snapshot.val();
-    if (!fcmToken) return res.status(404).json({ error: 'Customer FCM token not found' });
-
-    const message = {
-      token: fcmToken,
-      notification: {
-        title: 'تم إلغاء الطلب ❌',
-        body: `عذراً، تم إلغاء طلبك رقم #${orderId || ''}. السبب: ${reason || 'غير متوفر'}`,
-      },
-      data: { orderId: orderId || '', reason: reason || '', click_action: 'FLUTTER_NOTIFICATION_CLICK' },
-    };
-
-    const response = await getMessaging().send(message);
-    res.status(200).json({ success: true, messageId: response });
-  } catch (error) {
-    console.error('Error sending customer notification:', error);
-    res.status(500).json({ error: error.message });
-  }
+try {
+const { customerId, orderId, reason } = req.body;
+if (!customerId) return res.status(400).json({ error: 'Missing customerId' });
+const snapshot = await getDatabase().ref(users/${customerId}/fcmToken).once('value');
+const fcmToken = snapshot.val();
+if (!fcmToken) return res.status(404).json({ error: 'Customer FCM token not found' });
+const message = {
+token: fcmToken,
+notification: {
+title: 'تم إلغاء الطلب ❌',
+body: عذراً، تم إلغاء طلبك رقم #${orderId || ''}. السبب: ${reason || 'غير متوفر'},
+},
+data: { orderId: orderId || '', reason: reason || '', click_action: 'FLUTTER_NOTIFICATION_CLICK' },
+};
+const response = await getMessaging().send(message);
+res.status(200).json({ success: true, messageId: response });
+} catch (error) {
+console.error('Error sending customer notification:', error);
+res.status(500).json({ error: error.message });
+}
 });
-
 app.post('/send-restaurant-cancellation-notification', async (req, res) => {
-  try {
-    const { restaurantId, orderId, customerName, reason } = req.body;
-    if (!restaurantId) return res.status(400).json({ error: 'Missing restaurantId' });
-
-    const snapshot = await getDatabase().ref(`restaurants/${restaurantId}/fcmToken`).once('value');
-    const fcmToken = snapshot.val();
-    if (!fcmToken) return res.status(404).json({ error: 'Restaurant FCM token not found' });
-
-    const message = {
-      token: fcmToken,
-      notification: {
-        title: 'تم إلغاء الطلب من قبل الزبون ❌',
-        body: `الزبون ${customerName || 'الزبون'} قام بإلغاء الطلب رقم #${orderId || ''}. السبب: ${reason || 'غير متوفر'}`,
-      },
-      data: { orderId: orderId || '', reason: reason || '', click_action: 'FLUTTER_NOTIFICATION_CLICK' },
-    };
-
-    const response = await getMessaging().send(message);
-    res.status(200).json({ success: true, messageId: response });
-  } catch (error) {
-    console.error('Error sending restaurant cancellation notification:', error);
-    res.status(500).json({ error: error.message });
-  }
+try {
+const { restaurantId, orderId, customerName, reason } = req.body;
+if (!restaurantId) return res.status(400).json({ error: 'Missing restaurantId' });
+const snapshot = await getDatabase().ref(restaurants/${restaurantId}/fcmToken).once('value');
+const fcmToken = snapshot.val();
+if (!fcmToken) return res.status(404).json({ error: 'Restaurant FCM token not found' });
+const message = {
+token: fcmToken,
+notification: {
+title: 'تم إلغاء الطلب من قبل الزبون ❌',
+body: الزبون ${customerName || 'الزبون'} قام بإلغاء الطلب رقم #${orderId || ''}. السبب: ${reason || 'غير متوفر'},
+},
+data: { orderId: orderId || '', reason: reason || '', click_action: 'FLUTTER_NOTIFICATION_CLICK' },
+};
+const response = await getMessaging().send(message);
+res.status(200).json({ success: true, messageId: response });
+} catch (error) {
+console.error('Error sending restaurant cancellation notification:', error);
+res.status(500).json({ error: error.message });
+}
 });
-
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Server is running on port ${PORT}`);
-  connectToWhatsApp();
+console.log(Server is running on port ${PORT});
+connectToWhatsApp();
 });
