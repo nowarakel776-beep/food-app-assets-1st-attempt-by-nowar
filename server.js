@@ -3,9 +3,7 @@ const { initializeApp, cert } = require('firebase-admin/app');
 const { getMessaging } = require('firebase-admin/messaging');
 const { getDatabase } = require('firebase-admin/database');
 const { getAuth } = require('firebase-admin/auth');
-const { default: makeWASocket, DisconnectReason, useMultiFileAuthState, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
-const fs = require('fs');
-const path = require('path');
+const { default: makeWASocket, DisconnectReason, initAuthCreds, proto, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
 const qrcodeTerminal = require('qrcode-terminal'); 
 const QRCodeImage = require('qrcode');
 const { Boom } = require('@hapi/boom');
@@ -45,17 +43,58 @@ initializeApp({
 let waSock;
 let isWhatsAppReady = false;
 
-// WhatsApp authentication is stored on the Render persistent disk, NOT in RTDB.
-// In Render, attach a persistent disk mounted at /var/data and set:
-// WHATSAPP_AUTH_DIR=/var/data/whatsapp_auth
-const WHATSAPP_AUTH_DIR = path.resolve(
-  process.env.WHATSAPP_AUTH_DIR || '/var/data/whatsapp_auth'
-);
+// VOLATILE WHATSAPP AUTHENTICATION STATE
+// This is intentionally memory-only. No WhatsApp credentials or Signal keys
+// are read from or written to Firebase RTDB, local files, or another store.
+// A process restart/redeploy clears this state and requires a fresh QR scan.
+function useInMemoryAuthState() {
+  const creds = initAuthCreds();
+  const keyStore = new Map();
 
-async function loadWhatsAppAuthState() {
-  fs.mkdirSync(WHATSAPP_AUTH_DIR, { recursive: true });
-  console.log(`Loading WhatsApp authentication from local disk: ${WHATSAPP_AUTH_DIR}`);
-  return useMultiFileAuthState(WHATSAPP_AUTH_DIR);
+  const keys = {
+    get: async (type, ids) => {
+      const category = keyStore.get(type);
+      const result = {};
+
+      for (const id of ids) {
+        if (!category || !category.has(id)) continue;
+
+        const value = category.get(id);
+        result[id] = type === 'app-state-sync-key'
+          ? proto.Message.AppStateSyncKeyData.fromObject(value)
+          : value;
+      }
+
+      return result;
+    },
+
+    set: async (data) => {
+      for (const [type, entries] of Object.entries(data || {})) {
+        let category = keyStore.get(type);
+
+        for (const [id, value] of Object.entries(entries || {})) {
+          if (value === null || value === undefined) {
+            if (category) {
+              category.delete(id);
+              if (category.size === 0) keyStore.delete(type);
+            }
+            continue;
+          }
+
+          if (!category) {
+            category = new Map();
+            keyStore.set(type, category);
+          }
+
+          category.set(id, value);
+        }
+      }
+    }
+  };
+
+  return {
+    state: { creds, keys }
+  };
 }
 
 // Global server system uptime health check route
@@ -92,7 +131,8 @@ app.get('/qrcode', (req, res) => {
 // Initialize Socket Connection Pipeline
 async function connectToWhatsApp() {
   isWhatsAppReady = false;
-  const { state, saveCreds } = await loadWhatsAppAuthState();
+  const { state } = useInMemoryAuthState();
+  console.log('WhatsApp authentication storage: MEMORY ONLY (no session persistence).');
 
   let version = [2, 3000, 1015901307]; 
   try {
@@ -145,7 +185,7 @@ async function connectToWhatsApp() {
     }
   });
 
-  waSock.ev.on('creds.update', saveCreds);
+  // Intentionally do not persist creds.update: credentials exist only in RAM.
 
   waSock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type === 'notify') {
