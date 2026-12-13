@@ -16,6 +16,15 @@ const qrcode = require('qrcode-terminal');
 const { Boom } = require('@hapi/boom');
 const cors = require('cors');
 
+// Prevent background Baileys errors (e.g., 400 bad-request on retry/assertSessions) from crashing Render
+process.on('unhandledRejection', (reason) => {
+  console.error('⚠️ Unhandled Promise Rejection (guarded):', reason?.message || reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('⚠️ Uncaught Exception (guarded):', err?.message || err);
+});
+
 const app = express();
 app.use(express.json());
 app.use(cors());
@@ -51,11 +60,29 @@ const cleanPhoneNumber = (phone) => {
   return digits;
 };
 
-// Firebase RTDB forbids '.', '#', '$', '[', and ']' in path segments
+// Firebase RTDB forbids '.', '#', '$', '/', '[', and ']' in both path segments and nested object keys
 const sanitizeKey = (key) =>
   String(key ?? '')
-    .replace(/[.#$\[\]]/g, '_')
+    .replace(/[.#$/\[\]]/g, '_')
     .trim();
+
+const sanitizeObjectKeys = (value) => {
+  if (Array.isArray(value)) {
+    return value.map(sanitizeObjectKeys);
+  }
+  if (value !== null && typeof value === 'object') {
+    const cleaned = {};
+    for (const [k, v] of Object.entries(value)) {
+      const safeK = sanitizeKey(k) || '_empty_';
+      cleaned[safeK] = sanitizeObjectKeys(v);
+    }
+    return cleaned;
+  }
+  return value;
+};
+
+const serializeForDb = (val) =>
+  sanitizeObjectKeys(JSON.parse(JSON.stringify(val, BufferJSON.replacer)));
 
 // ==========================================
 // --- FIREBASE AUTH STATE ADAPTER FOR BAILEYS ---
@@ -73,10 +100,7 @@ async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
     : initAuthCreds();
 
   const saveCreds = async () => {
-    const serializedCreds = JSON.parse(
-      JSON.stringify(creds, BufferJSON.replacer)
-    );
-    await ref.child('creds').set(serializedCreds);
+    await ref.child('creds').set(serializeForDb(creds));
   };
 
   return {
@@ -117,9 +141,7 @@ async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
               const value = data[category][id];
               const path = ref.child('keys').child(safeCategory).child(safeId);
               if (value) {
-                tasks.push(
-                  path.set(JSON.parse(JSON.stringify(value, BufferJSON.replacer)))
-                );
+                tasks.push(path.set(serializeForDb(value)));
               } else {
                 tasks.push(path.remove());
               }
@@ -180,6 +202,7 @@ async function connectToWhatsApp() {
       markOnlineOnConnect: false,
       browser: Browsers.ubuntu('Firefox'),
       syncFullHistory: false,
+      getMessage: async () => undefined,
     });
 
     waSock.ev.on('connection.update', (update) => {
@@ -237,23 +260,33 @@ async function connectToWhatsApp() {
 
     // Save updated credentials and Signal/session keys to Firebase RTDB
     waSock.ev.on('creds.update', async () => {
-      await saveCreds();
+      try {
+        await saveCreds();
+      } catch (err) {
+        console.error('Error saving creds to RTDB:', err.message);
+      }
     });
 
-    // Silent/unmonitored notice for inbound replies from users
+    // Silent/unmonitored notice for inbound direct replies from users
     waSock.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type === 'notify') {
-        const incomingMsg = messages[0];
-        if (!incomingMsg.key.fromMe && incomingMsg.message) {
-          const senderJid = incomingMsg.key.remoteJid;
-          await waSock.sendMessage(
-            senderJid,
-            {
-              text: '⚠️ This is an automated notification channel. Please enter your verification code inside the app. Replies are unmonitored.',
-            },
-            { quoted: incomingMsg }
-          );
-        }
+      if (type !== 'notify') return;
+      try {
+        const incomingMsg = messages?.[0];
+        if (!incomingMsg || incomingMsg.key.fromMe || !incomingMsg.message) return;
+
+        const senderJid = incomingMsg.key.remoteJid;
+        // Only reply to standard direct user JIDs (ignore groups, status broadcasts, and @lid)
+        if (!senderJid || !senderJid.endsWith('@s.whatsapp.net')) return;
+
+        await waSock.sendMessage(
+          senderJid,
+          {
+            text: '⚠️ This is an automated notification channel. Please enter your verification code inside the app. Replies are unmonitored.',
+          },
+          { quoted: incomingMsg }
+        );
+      } catch (err) {
+        console.error('Error sending auto-reply notice:', err.message);
       }
     });
   } catch (err) {
