@@ -3,8 +3,9 @@ const { initializeApp, cert } = require('firebase-admin/app');
 const { getMessaging } = require('firebase-admin/messaging');
 const { getDatabase } = require('firebase-admin/database');
 const { getAuth } = require('firebase-admin/auth');
-const { default: makeWASocket, DisconnectReason, initAuthCreds, BufferJSON, proto } = require('@whiskeysockets/baileys');
-const qrcode = require('qrcode-terminal');
+const { default: makeWASocket, DisconnectReason, initAuthCreds, BufferJSON, proto, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
+const qrcodeTerminal = require('qrcode-terminal'); 
+const QRCodeImage = require('qrcode');
 const { Boom } = require('@hapi/boom');
 const cors = require('cors');
 
@@ -12,12 +13,16 @@ const app = express();
 app.use(express.json());
 app.use(cors());
 
-// Initialize Firebase Admin using environment variables & Realtime Database URL
+// Global state variables for QR tracking
+let currentQrCode = null;
+let currentQrImageData = null;
+
+// Initialize Firebase Admin SDK
 initializeApp({
   credential: cert({
     projectId: process.env.FIREBASE_PROJECT_ID,
     clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-    privateKey: process.env.FIREBASE_PRIVATE_KEY ? process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n') : undefined,
+    privateKey: process.env.FIREBASE_PRIVATE_KEY ? process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\\n') : undefined,
   }),
   databaseURL: "https://foodiehub-5919d-default-rtdb.firebaseio.com"
 });
@@ -25,9 +30,7 @@ initializeApp({
 let waSock;
 let isWhatsAppReady = false;
 
-// ==========================================
-// --- FIREBASE AUTH STATE ADAPTER FOR BAILEYS ---
-// ==========================================
+// Firebase Authentication State Mapping Adapter
 async function useFirebaseAuthState(dbPath = 'whatsapp_auth_session') {
   const db = getDatabase();
   const ref = db.ref(dbPath);
@@ -82,9 +85,7 @@ async function useFirebaseAuthState(dbPath = 'whatsapp_auth_session') {
   };
 }
 
-// ==========================================
-// --- KEEP-ALIVE ENDPOINT (For GitHub Actions) ---
-// ==========================================
+// Global server system uptime health check route
 app.get('/', (req, res) => {
   res.status(200).json({
     status: 'online',
@@ -94,28 +95,71 @@ app.get('/', (req, res) => {
   });
 });
 
-// Initialize Baileys WhatsApp Connection with Firebase Persistence
+// Web visual gateway built explicitly for headless hosting environments like Render
+app.get('/qrcode', (req, res) => {
+  if (isWhatsAppReady) {
+    return res.send('<h1>✅ WhatsApp connected successfully!</h1>');
+  }
+  if (!currentQrImageData) {
+    return res.send('<h1>⏳ Waiting for QR code... Refreshing in a few seconds.</h1><script>setTimeout(() => { location.reload(); }, 5000);</script>');
+  }
+  
+  res.send(`
+    <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; font-family: Arial, sans-serif;">
+      <h2>Scan this QR code with WhatsApp</h2>
+      <img src="\${currentQrImageData}" style="border: 1px solid #ccc; padding: 10px; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.1);" />
+      <p style="color: #666; margin-top: 15px;">This page reloads automatically every 5 seconds if a new code is generated.</p>
+    </div>
+    <script>
+      setTimeout(() => { location.reload(); }, 5000);
+    </script>
+  `);
+});
+
+// Initialize Socket Connection Pipeline
 async function connectToWhatsApp() {
   isWhatsAppReady = false;
   const { state, saveCreds } = await useFirebaseAuthState('tikram_whatsapp_session');
 
+  let version = [2, 3000, 1015937324]; // Safe default fallback array
+  try {
+    const latest = await fetchLatestBaileysVersion();
+    version = latest.version;
+    console.log(`Fetched latest WhatsApp Web version: v\${version.join('.')}`);
+  } catch (err) {
+    console.log('Failed to fetch latest web version, utilizing fallback stack:', err.message);
+  }
+
   waSock = makeWASocket({
-    printQRInTerminal: false,
     auth: state,
+    version, // Passed the dynamically fetched version array
     markOnlineOnConnect: false,
-    browser: ['Tikram Server', 'FireFox', '1.0.0']
+    // Standard user-agent signature array to prevent silent blocks from WhatsApp
+    browser: ['Ubuntu', 'Chrome', '20.0.04'] 
   });
 
-  waSock.ev.on('connection.update', (update) => {
+  waSock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
-      console.log('Scan this QR code with your WhatsApp Business app:');
-      qrcode.generate(qr, { small: true });
+      currentQrCode = qr;
+      console.log('=== NEW QR CODE RECEIVED ===');
+      
+      // Fallback log stream for debugging logs
+      qrcodeTerminal.generate(qr, { small: true });
+
+      // Encoding conversion to base64 image data string for web access
+      try {
+        currentQrImageData = await QRCodeImage.toDataURL(qr);
+      } catch (err) {
+        console.error('Failed to generate Base64 QR Image:', err);
+      }
     }
 
     if (connection === 'close') {
       isWhatsAppReady = false;
+      currentQrCode = null;
+      currentQrImageData = null;
       const shouldReconnect = (lastDisconnect?.error instanceof Boom)?.output?.statusCode !== DisconnectReason.loggedOut;
       console.log('Connection closed, reconnecting:', shouldReconnect);
       if (shouldReconnect) {
@@ -123,6 +167,8 @@ async function connectToWhatsApp() {
       }
     } else if (connection === 'open') {
       console.log('✅ WhatsApp bot connected successfully!');
+      currentQrCode = null;
+      currentQrImageData = null;
       setTimeout(() => {
         isWhatsAppReady = true;
       }, 3000);
@@ -131,7 +177,6 @@ async function connectToWhatsApp() {
 
   waSock.ev.on('creds.update', saveCreds);
 
-  // Silent/unmonitored notice for inbound replies from users
   waSock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type === 'notify') {
       const incomingMsg = messages[0];
@@ -145,20 +190,17 @@ async function connectToWhatsApp() {
   });
 }
 
-// Helper to clean and normalize phone numbers (supports 09xxxxxxxx and +963xxxxxxxxx)
 const cleanPhoneNumber = (phone) => {
   const digits = String(phone ?? '').replace(/[^0-9]/g, '');
-  if (/^09\d{8}$/.test(digits)) {
-    return `963${digits.slice(1)}`;
+  if (/^09\\d{8}$/.test(digits)) {
+    return `963\${digits.slice(1)}`;
   }
   return digits;
 };
 
 // ==========================================
-// --- WHATSAPP OTP & AUTHENTICATION ROUTES ---
+// --- WHATSAPP OTP ROUTES ---
 // ==========================================
-
-// 1. Send OTP Route
 app.post('/api/auth/send-otp', async (req, res) => {
   try {
     const { phoneNumber } = req.body;
@@ -172,7 +214,7 @@ app.post('/api/auth/send-otp', async (req, res) => {
     }
 
     try {
-      const blacklistSnap = await rtdb.ref(`blacklisted_phones/${cleanNumber}`).once('value');
+      const blacklistSnap = await rtdb.ref(`blacklisted_phones/\${cleanNumber}`).once('value');
       if (blacklistSnap.exists()) {
         return res.status(403).json({ error: 'This phone number has been suspended.' });
       }
@@ -183,15 +225,15 @@ app.post('/api/auth/send-otp', async (req, res) => {
     const otpCode = Math.floor(100000 + Math.random() * 900000).toString();
     const expiresAt = Date.now() + 3 * 60 * 1000;
 
-    await rtdb.ref(`phone_otps/${cleanNumber}`).set({
+    await rtdb.ref(`phone_otps/\${cleanNumber}`).set({
       code: otpCode,
       expiresAt: expiresAt,
     });
 
-    const recipientJid = `${cleanNumber}@s.whatsapp.net`;
+    const recipientJid = `\${cleanNumber}@s.whatsapp.net`;
 
     await waSock.sendMessage(recipientJid, { 
-      text: `Your verification code is: *${otpCode}*\n\nValid for 3 minutes.` 
+      text: `Your verification code is: *\${otpCode}*\\n\\nValid for 3 minutes.` 
     });
 
     res.status(200).json({ success: true, message: 'OTP sent successfully via WhatsApp' });
@@ -201,17 +243,16 @@ app.post('/api/auth/send-otp', async (req, res) => {
   }
 });
 
-// 2. Verify OTP & Issue Firebase Custom Token Route
 app.post('/api/auth/verify-otp', async (req, res) => {
   try {
     const { phoneNumber, code } = req.body;
     if (!phoneNumber || !code) return res.status(400).json({ error: 'Phone number and code are required' });
 
     const cleanNumber = cleanPhoneNumber(phoneNumber);
-    const formattedPhone = `+${cleanNumber}`;
+    const formattedPhone = `+\${cleanNumber}`;
     const rtdb = getDatabase();
 
-    const otpRef = rtdb.ref(`phone_otps/${cleanNumber}`);
+    const otpRef = rtdb.ref(`phone_otps/\${cleanNumber}`);
     const otpSnap = await otpRef.once('value');
 
     if (!otpSnap.exists()) {
@@ -250,22 +291,15 @@ app.post('/api/auth/verify-otp', async (req, res) => {
 });
 
 // ==========================================
-// --- EXISTING NOTIFICATION ENDPOINTS ---
+// --- FCM NOTIFICATION ENDPOINTS ---
 // ==========================================
-
 app.post('/send-notification', async (req, res) => {
   const { token, title, body, data } = req.body;
-
-  if (!token) {
-    return res.status(400).json({ error: 'Missing FCM device token' });
-  }
+  if (!token) return res.status(400).json({ error: 'Missing FCM device token' });
 
   const message = {
     token: token,
-    notification: {
-      title: title || 'New Update',
-      body: body || '',
-    },
+    notification: { title: title || 'New Update', body: body || '' },
     data: data || {},
   };
 
@@ -281,28 +315,19 @@ app.post('/send-notification', async (req, res) => {
 app.post('/send-order-notification', async (req, res) => {
   try {
     const { restaurantId, orderId, customerName } = req.body;
+    if (!restaurantId) return res.status(400).json({ error: 'Missing restaurantId' });
 
-    if (!restaurantId) {
-      return res.status(400).json({ error: 'Missing restaurantId' });
-    }
-
-    const snapshot = await getDatabase().ref(`restaurants/${restaurantId}/fcmToken`).once('value');
+    const snapshot = await getDatabase().ref(`restaurants/\${restaurantId}/fcmToken`).once('value');
     const fcmToken = snapshot.val();
-
-    if (!fcmToken) {
-      return res.status(404).json({ error: 'Restaurant FCM token not found' });
-    }
+    if (!fcmToken) return res.status(404).json({ error: 'Restaurant FCM token not found' });
 
     const message = {
       token: fcmToken,
       notification: {
         title: 'تم استلام طلب جديد! 🍔',
-        body: `الطلب رقم #${orderId || ''} تم وضعه من قبل  ${customerName || 'زبون'}.`,
+        body: `الطلب رقم #\${orderId || ''} تم وضعه من قبل \${customerName || 'زبون'}.`,
       },
-      data: {
-        orderId: orderId || '',
-        click_action: 'FLUTTER_NOTIFICATION_CLICK',
-      },
+      data: { orderId: orderId || '', click_action: 'FLUTTER_NOTIFICATION_CLICK' },
     };
 
     const response = await getMessaging().send(message);
@@ -316,28 +341,19 @@ app.post('/send-order-notification', async (req, res) => {
 app.post('/send-driver-notification', async (req, res) => {
   try {
     const { driverId, orderId, restaurantName } = req.body;
+    if (!driverId) return res.status(400).json({ error: 'Missing driverId' });
 
-    if (!driverId) {
-      return res.status(400).json({ error: 'Missing driverId' });
-    }
-
-    const snapshot = await getDatabase().ref(`users/${driverId}/fcmToken`).once('value');
+    const snapshot = await getDatabase().ref(`users/\${driverId}/fcmToken`).once('value');
     const fcmToken = snapshot.val();
-
-    if (!fcmToken) {
-      return res.status(404).json({ error: 'Driver FCM token not found' });
-    }
+    if (!fcmToken) return res.status(404).json({ error: 'Driver FCM token not found' });
 
     const message = {
       token: fcmToken,
       notification: {
         title: 'لديك مهمة جديدة! 🚚',
-        body: `لديك طلب في  ${restaurantName || 'مطعم'}.`,
+        body: `لديك طلب في \${restaurantName || 'مطعم'}.`,
       },
-      data: {
-        orderId: orderId || '',
-        click_action: 'FLUTTER_NOTIFICATION_CLICK',
-      },
+      data: { orderId: orderId || '', click_action: 'FLUTTER_NOTIFICATION_CLICK' },
     };
 
     const response = await getMessaging().send(message);
@@ -351,29 +367,19 @@ app.post('/send-driver-notification', async (req, res) => {
 app.post('/send-customer-notification', async (req, res) => {
   try {
     const { customerId, orderId, reason } = req.body;
+    if (!customerId) return res.status(400).json({ error: 'Missing customerId' });
 
-    if (!customerId) {
-      return res.status(400).json({ error: 'Missing customerId' });
-    }
-
-    const snapshot = await getDatabase().ref(`users/${customerId}/fcmToken`).once('value');
+    const snapshot = await getDatabase().ref(`users/\${customerId}/fcmToken`).once('value');
     const fcmToken = snapshot.val();
-
-    if (!fcmToken) {
-      return res.status(404).json({ error: 'Customer FCM token not found' });
-    }
+    if (!fcmToken) return res.status(404).json({ error: 'Customer FCM token not found' });
 
     const message = {
       token: fcmToken,
       notification: {
         title: 'تم إلغاء الطلب ❌',
-        body: `عذراً، تم إلغاء طلبك رقم #${orderId || ''}. السبب: ${reason || 'غير متوفر'}`,
+        body: `عذراً، تم إلغاء طلبك رقم #\${orderId || ''}. السبب: \${reason || 'غير متوفر'}`,
       },
-      data: {
-        orderId: orderId || '',
-        reason: reason || '',
-        click_action: 'FLUTTER_NOTIFICATION_CLICK',
-      },
+      data: { orderId: orderId || '', reason: reason || '', click_action: 'FLUTTER_NOTIFICATION_CLICK' },
     };
 
     const response = await getMessaging().send(message);
@@ -387,29 +393,19 @@ app.post('/send-customer-notification', async (req, res) => {
 app.post('/send-restaurant-cancellation-notification', async (req, res) => {
   try {
     const { restaurantId, orderId, customerName, reason } = req.body;
+    if (!restaurantId) return res.status(400).json({ error: 'Missing restaurantId' });
 
-    if (!restaurantId) {
-      return res.status(400).json({ error: 'Missing restaurantId' });
-    }
-
-    const snapshot = await getDatabase().ref(`restaurants/${restaurantId}/fcmToken`).once('value');
+    const snapshot = await getDatabase().ref(`restaurants/\${restaurantId}/fcmToken`).once('value');
     const fcmToken = snapshot.val();
-
-    if (!fcmToken) {
-      return res.status(404).json({ error: 'Restaurant FCM token not found' });
-    }
+    if (!fcmToken) return res.status(404).json({ error: 'Restaurant FCM token not found' });
 
     const message = {
       token: fcmToken,
       notification: {
         title: 'تم إلغاء الطلب من قبل الزبون ❌',
-        body: `الزبون ${customerName || 'الزبون'} قام بإلغاء الطلب رقم #${orderId || ''}. السبب: ${reason || 'غير متوفر'}`,
+        body: `الزبون \${customerName || 'الزبون'} قام بإلغاء الطلب رقم #\${orderId || ''}. السبب: \${reason || 'غير متوفر'}`,
       },
-      data: {
-        orderId: orderId || '',
-        reason: reason || '',
-        click_action: 'FLUTTER_NOTIFICATION_CLICK',
-      },
+      data: { orderId: orderId || '', reason: reason || '', click_action: 'FLUTTER_NOTIFICATION_CLICK' },
     };
 
     const response = await getMessaging().send(message);
@@ -422,7 +418,6 @@ app.post('/send-restaurant-cancellation-notification', async (req, res) => {
 
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Server is running on port ${PORT}`);
-  connectToWhatsApp(); // Initialize WhatsApp connection on server boot
+  console.log(`Server is running on port \${PORT}`);
+  connectToWhatsApp();
 });
-
