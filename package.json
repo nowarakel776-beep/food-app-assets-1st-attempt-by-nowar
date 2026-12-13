@@ -11,7 +11,7 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.24",
+    "@whiskeysockets/baileys": "^7.1.2",
     "cors": "^2.8.6",
     "express": "^5.2.1",
     "firebase-admin": "^14.4.0",
@@ -21,6 +21,6 @@
   "allowScripts": {
     "@firebase/util@1.15.3": true,
     "protobufjs@7.6.6": true,
-    "@whiskeysockets/baileys@6.7.24": true
+    "@whiskeysockets/baileys@7.1.2": true
   }
 }
