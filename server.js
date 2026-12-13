@@ -22,9 +22,12 @@ initializeApp({
   credential: cert({
     projectId: process.env.FIREBASE_PROJECT_ID,
     clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-    privateKey: process.env.FIREBASE_PRIVATE_KEY ? process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\\n') : undefined,
+    // FIXED: Corrected pattern formatting to properly evaluate true cryptographic line break markers (\n)
+    privateKey: process.env.FIREBASE_PRIVATE_KEY 
+      ? process.env.FIREBASE_PRIVATE_KEY.replace(/\\n/g, '\n').replace(/\n/g, '\n') 
+      : undefined,
   }),
-  databaseURL: "https://foodiehub-5919d-default-rtdb.firebaseio.com"
+  databaseURL: "https://firebaseio.com"
 });
 
 let waSock;
@@ -121,7 +124,7 @@ async function connectToWhatsApp() {
   isWhatsAppReady = false;
   const { state, saveCreds } = await useFirebaseAuthState('tikram_whatsapp_session');
 
-  let version = [2, 3000, 1015937324]; // Safe default fallback array
+  let version = [2, 3000, 1015901307]; 
   try {
     const latest = await fetchLatestBaileysVersion();
     version = latest.version;
@@ -132,9 +135,8 @@ async function connectToWhatsApp() {
 
   waSock = makeWASocket({
     auth: state,
-    version, // Passed the dynamically fetched version array
+    version, 
     markOnlineOnConnect: false,
-    // Standard user-agent signature array to prevent silent blocks from WhatsApp
     browser: ['Ubuntu', 'Chrome', '20.0.04'] 
   });
 
@@ -145,10 +147,8 @@ async function connectToWhatsApp() {
       currentQrCode = qr;
       console.log('=== NEW QR CODE RECEIVED ===');
       
-      // Fallback log stream for debugging logs
       qrcodeTerminal.generate(qr, { small: true });
 
-      // Encoding conversion to base64 image data string for web access
       try {
         currentQrImageData = await QRCodeImage.toDataURL(qr);
       } catch (err) {
@@ -192,7 +192,7 @@ async function connectToWhatsApp() {
 
 const cleanPhoneNumber = (phone) => {
   const digits = String(phone ?? '').replace(/[^0-9]/g, '');
-  if (/^09\\d{8}$/.test(digits)) {
+  if (/^09\d{8}$/.test(digits)) {
     return `963\${digits.slice(1)}`;
   }
   return digits;
@@ -233,7 +233,7 @@ app.post('/api/auth/send-otp', async (req, res) => {
     const recipientJid = `\${cleanNumber}@s.whatsapp.net`;
 
     await waSock.sendMessage(recipientJid, { 
-      text: `Your verification code is: *\${otpCode}*\\n\\nValid for 3 minutes.` 
+      text: `Your verification code is: *\${otpCode}*\n\nValid for 3 minutes.` 
     });
 
     res.status(200).json({ success: true, message: 'OTP sent successfully via WhatsApp' });
