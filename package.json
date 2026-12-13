@@ -15,11 +15,12 @@
     "cors": "^2.8.6",
     "express": "^5.2.1",
     "firebase-admin": "^14.4.0",
+    "qrcode": "^1.5.4",
     "qrcode-terminal": "^0.12.0"
   },
   "allowScripts": {
-    "@whiskeysockets/baileys@6.7.24": true,
     "@firebase/util@1.15.3": true,
-    "protobufjs@7.6.6": true
+    "protobufjs@7.6.6": true,
+    "@whiskeysockets/baileys@6.7.24": true
   }
 }
