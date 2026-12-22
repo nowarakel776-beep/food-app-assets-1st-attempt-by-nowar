@@ -127,7 +127,7 @@ async function sendAdminOrderAlert({
 
   try {
     if (orderId) {
-      const orderSnap = await rtdb.ref(`${restaurantId}/orders/${orderId}`).once('value');
+      const orderSnap = await rtdb.ref(`restaurants/${restaurantId}/orders/${orderId}`).once('value');
       if (orderSnap.exists()) {
         orderData = orderSnap.val() || {};
       } else if (restaurantId) {
