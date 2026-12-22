@@ -87,6 +87,8 @@ const serializeForDb = (val) =>
 // ==========================================
 // --- ADMIN WHATSAPP ORDERS RADAR HELPER ---
 // ==========================================
+const alertedNewOrders = new Set();
+
 async function sendAdminOrderAlert({
   eventType,
   orderId,
@@ -96,6 +98,7 @@ async function sendAdminOrderAlert({
   reason,
   notificationTitle,
   notificationBody,
+  prefetchedOrderData,
 }) {
   if (process.env.ENABLE_ADMIN_WHATSAPP_CC !== 'true') return;
 
@@ -110,7 +113,7 @@ async function sendAdminOrderAlert({
 
   let restaurantName = restaurantId || 'غير معروف';
   let restaurantPhone = '';
-  let orderData = null;
+  let orderData = prefetchedOrderData || null;
 
   try {
     if (restaurantId) {
@@ -126,22 +129,22 @@ async function sendAdminOrderAlert({
   }
 
   try {
-    if (orderId) {
-      const orderSnap = await rtdb.ref(`restaurants/${restaurantId}/orders/${orderId}`).once('value');
-      if (orderSnap.exists()) {
-        orderData = orderSnap.val() || {};
-      } else if (restaurantId) {
-        const restOrderSnap = await rtdb
-          .ref(`restaurants/${restaurantId}/orders/${orderId}`)
+    if (!orderData && orderId && restaurantId) {
+      const restOrderSnap = await rtdb
+        .ref(`restaurants/${restaurantId}/orders/${orderId}`)
+        .once('value');
+      if (restOrderSnap.exists()) {
+        orderData = restOrderSnap.val() || {};
+      } else {
+        const histSnap = await rtdb
+          .ref(`restaurants/${restaurantId}/restaurantHistory/${orderId}`)
           .once('value');
-        if (restOrderSnap.exists()) {
-          orderData = restOrderSnap.val() || {};
+        if (histSnap.exists()) {
+          orderData = histSnap.val() || {};
         } else {
-          const histSnap = await rtdb
-            .ref(`restaurants/${restaurantId}/restaurantHistory/${orderId}`)
-            .once('value');
-          if (histSnap.exists()) {
-            orderData = histSnap.val() || {};
+          const orderSnap = await rtdb.ref(`${restaurantId}/orders/${orderId}`).once('value');
+          if (orderSnap.exists()) {
+            orderData = orderSnap.val() || {};
           }
         }
       }
@@ -152,21 +155,6 @@ async function sendAdminOrderAlert({
 
   if (orderData?.name && restaurantName === (restaurantId || 'غير معروف')) {
     restaurantName = orderData.name;
-  }
-
-  if (eventType === 'NEW_ORDER') {
-    const text = [
-      notificationTitle || 'تم استلام طلب جديد! 🍔',
-      notificationBody || `الطلب رقم #${orderId || ''} تم وضعه من قبل  ${customerName || 'زبون'}.`,
-      `🏪 المطعم: ${restaurantName}`,
-    ].join('\n');
-
-    try {
-      await waSock.sendMessage(adminJid, { text });
-    } catch (err) {
-      console.error('Admin WhatsApp radar send failed:', err.message);
-    }
-    return;
   }
 
   const resolvedCustomerName =
@@ -187,7 +175,7 @@ async function sendAdminOrderAlert({
   const resolvedTotal = orderData?.totalPrice ?? orderData?.total ?? orderData?.price;
   const resolvedReason = reason || orderData?.cancelReason || orderData?.reason || 'غير متوفر';
 
-  // RTDB items is a JSON object of text values (with fallback for array/string)
+  // RTDB items is a JSON array or object of text values (with fallback for string)
   let itemsLines = '';
   const rawItems = orderData?.items;
   if (rawItems && typeof rawItems === 'object') {
@@ -208,7 +196,9 @@ async function sendAdminOrderAlert({
   }
 
   let header = '📦 *تحديث طلب*';
-  if (eventType === 'CANCELLED_BY_CUSTOMER') {
+  if (eventType === 'NEW_ORDER') {
+    header = `🍔 *طلب جديد — طلب #${orderId || ''}*`;
+  } else if (eventType === 'CANCELLED_BY_CUSTOMER') {
     header = `❌ *إلغاء من الزبون — طلب #${orderId || ''}*`;
   } else if (eventType === 'CANCELLED_BY_RESTAURANT') {
     header = `🛑 *إلغاء من المطعم — طلب #${orderId || ''}*`;
@@ -239,6 +229,67 @@ async function sendAdminOrderAlert({
   } catch (err) {
     console.error('Admin WhatsApp radar send failed:', err.message);
   }
+}
+
+// ==========================================
+// --- REALTIME DB LISTENER FOR NEW ORDERS ---
+// ==========================================
+let isOrderRadarAttached = false;
+
+function startNewOrdersRadarListener() {
+  if (isOrderRadarAttached) return;
+  isOrderRadarAttached = true;
+
+  const rtdb = getDatabase();
+  const restaurantsRef = rtdb.ref('restaurants');
+  const attachedRestaurants = new Set();
+  const radarBootTimestamp = Date.now();
+
+  const attachRestaurantOrdersListener = (restaurantId) => {
+    if (!restaurantId || attachedRestaurants.has(restaurantId)) return;
+    attachedRestaurants.add(restaurantId);
+
+    const ordersRef = rtdb.ref(`restaurants/${restaurantId}/orders`);
+
+    ordersRef.on('child_added', (orderSnap) => {
+      const orderId = orderSnap.key;
+      const orderData = orderSnap.val() || {};
+
+      if (!orderId || alertedNewOrders.has(orderId)) return;
+
+      // Ignore historical existing orders loaded on server startup
+      const orderTs = Number(orderData.timestamp || 0);
+      if (orderTs && orderTs < radarBootTimestamp - 15000) {
+        alertedNewOrders.add(orderId);
+        return;
+      }
+
+      if (orderData.status && orderData.status !== 'Pending') {
+        alertedNewOrders.add(orderId);
+        return;
+      }
+
+      alertedNewOrders.add(orderId);
+
+      // Small delay to ensure all child fields are written and avoid racing with HTTP endpoint
+      setTimeout(() => {
+        sendAdminOrderAlert({
+          eventType: 'NEW_ORDER',
+          orderId,
+          restaurantId: orderData.restaurantId || restaurantId,
+          customerId: orderData.customerId,
+          customerName: orderData.customerName,
+          prefetchedOrderData: orderData,
+        });
+      }, 1500);
+    });
+  };
+
+  restaurantsRef.on('child_added', (restSnap) => {
+    attachRestaurantOrdersListener(restSnap.key);
+  });
+
+  console.log('📡 RTDB New Orders Radar listener active on restaurants/*/orders');
 }
 
 // ==========================================
@@ -411,6 +462,7 @@ async function connectToWhatsApp() {
         );
         setTimeout(() => {
           isWhatsAppReady = true;
+          startNewOrdersRadarListener();
         }, 3000);
       }
     });
@@ -634,15 +686,18 @@ app.post('/send-order-notification', async (req, res) => {
 
     const response = await getMessaging().send(message);
 
-    // Admin WhatsApp CC for new order
-    await sendAdminOrderAlert({
-      eventType: 'NEW_ORDER',
-      orderId,
-      restaurantId,
-      customerName,
-      notificationTitle,
-      notificationBody,
-    });
+    // Admin WhatsApp CC for new order (deduplicated with RTDB listener)
+    if (!orderId || !alertedNewOrders.has(orderId)) {
+      if (orderId) alertedNewOrders.add(orderId);
+      sendAdminOrderAlert({
+        eventType: 'NEW_ORDER',
+        orderId,
+        restaurantId,
+        customerName,
+        notificationTitle,
+        notificationBody,
+      });
+    }
 
     res.status(200).json({ success: true, messageId: response });
   } catch (error) {
@@ -788,4 +843,3 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server is running on port ${PORT}`);
   connectToWhatsApp();
 });
-
