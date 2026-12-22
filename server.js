@@ -63,7 +63,7 @@ const cleanPhoneNumber = (phone) => {
 // Firebase RTDB forbids '.', '#', '$', '/', '[', and ']' in both path segments and nested object keys
 const sanitizeKey = (key) =>
   String(key ?? '')
-    .replace(/[.#$\/\[\]]/g, '_')
+    .replace(/[.#$/\[\]]/g, '_')
     .trim();
 
 const sanitizeObjectKeys = (value) => {
@@ -94,22 +94,13 @@ async function sendAdminOrderAlert({
   customerId,
   customerName,
   reason,
+  notificationTitle,
+  notificationBody,
 }) {
-  if (process.env.ENABLE_ADMIN_WHATSAPP_CC !== 'true') {
-    console.log('Admin radar skipped: ENABLE_ADMIN_WHATSAPP_CC is not true');
-    return;
-  }
+  if (process.env.ENABLE_ADMIN_WHATSAPP_CC !== 'true') return;
 
   const adminRaw = process.env.ADMIN_WHATSAPP_NUMBER;
-  if (!adminRaw) {
-    console.log('Admin radar skipped: ADMIN_WHATSAPP_NUMBER is missing');
-    return;
-  }
-
-  if (!waSock || !isWhatsAppReady) {
-    console.log('Admin radar skipped: WhatsApp socket not ready');
-    return;
-  }
+  if (!adminRaw || !waSock || !isWhatsAppReady) return;
 
   const adminClean = cleanPhoneNumber(adminRaw);
   if (!adminClean) return;
@@ -134,29 +125,26 @@ async function sendAdminOrderAlert({
     console.error('Admin radar restaurant lookup error:', err.message);
   }
 
-  const fetchOrderFromRtdb = async () => {
-    if (!orderId || !restaurantId) return null;
-
-    const activeSnap = await rtdb
-      .ref(`restaurants/${restaurantId}/orders/${orderId}`)
-      .once('value');
-    if (activeSnap.exists()) return activeSnap.val() || {};
-
-    const histSnap = await rtdb
-      .ref(`restaurants/${restaurantId}/restaurantHistory/${orderId}`)
-      .once('value');
-    if (histSnap.exists()) return histSnap.val() || {};
-
-    return null;
-  };
-
   try {
-    orderData = await fetchOrderFromRtdb();
-
-    // Retry once after 1.5s in case the app called the API slightly before RTDB finished writing
-    if (!orderData && eventType === 'NEW_ORDER') {
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-      orderData = await fetchOrderFromRtdb();
+    if (orderId) {
+      const orderSnap = await rtdb.ref(`orders/${orderId}`).once('value');
+      if (orderSnap.exists()) {
+        orderData = orderSnap.val() || {};
+      } else if (restaurantId) {
+        const restOrderSnap = await rtdb
+          .ref(`restaurants/${restaurantId}/orders/${orderId}`)
+          .once('value');
+        if (restOrderSnap.exists()) {
+          orderData = restOrderSnap.val() || {};
+        } else {
+          const histSnap = await rtdb
+            .ref(`restaurants/${restaurantId}/restaurantHistory/${orderId}`)
+            .once('value');
+          if (histSnap.exists()) {
+            orderData = histSnap.val() || {};
+          }
+        }
+      }
     }
   } catch (err) {
     console.error('Admin radar order lookup error:', err.message);
@@ -164,6 +152,21 @@ async function sendAdminOrderAlert({
 
   if (orderData?.name && restaurantName === (restaurantId || 'غير معروف')) {
     restaurantName = orderData.name;
+  }
+
+  if (eventType === 'NEW_ORDER') {
+    const text = [
+      notificationTitle || 'تم استلام طلب جديد! 🍔',
+      notificationBody || `الطلب رقم #${orderId || ''} تم وضعه من قبل  ${customerName || 'زبون'}.`,
+      `🏪 المطعم: ${restaurantName}`,
+    ].join('\n');
+
+    try {
+      await waSock.sendMessage(adminJid, { text });
+    } catch (err) {
+      console.error('Admin WhatsApp radar send failed:', err.message);
+    }
+    return;
   }
 
   const resolvedCustomerName =
@@ -177,7 +180,7 @@ async function sendAdminOrderAlert({
     orderData?.phone || orderData?.customerPhone || orderData?.phoneNumber || '';
 
   const resolvedAddress =
-    orderData?.deliveryAddress || orderData?.location || '';
+    orderData?.deliveryAddress || orderData?.address || orderData?.location || '';
 
   const resolvedSpecialRequest = orderData?.specialRequest || '';
   const resolvedStatus = orderData?.status || '';
@@ -205,9 +208,7 @@ async function sendAdminOrderAlert({
   }
 
   let header = '📦 *تحديث طلب*';
-  if (eventType === 'NEW_ORDER') {
-    header = `🚨 *طلب جديد #${orderId || ''}*`;
-  } else if (eventType === 'CANCELLED_BY_CUSTOMER') {
+  if (eventType === 'CANCELLED_BY_CUSTOMER') {
     header = `❌ *إلغاء من الزبون — طلب #${orderId || ''}*`;
   } else if (eventType === 'CANCELLED_BY_RESTAURANT') {
     header = `🛑 *إلغاء من المطعم — طلب #${orderId || ''}*`;
@@ -235,7 +236,6 @@ async function sendAdminOrderAlert({
 
   try {
     await waSock.sendMessage(adminJid, { text: lines.join('\n') });
-    console.log(`✅ Admin radar sent (${eventType}) for order #${orderId || 'N/A'}`);
   } catch (err) {
     console.error('Admin WhatsApp radar send failed:', err.message);
   }
@@ -608,14 +608,6 @@ app.post('/send-order-notification', async (req, res) => {
       return res.status(400).json({ error: 'Missing restaurantId' });
     }
 
-    // Trigger Admin WhatsApp CC independently so FCM errors never block it
-    sendAdminOrderAlert({
-      eventType: 'NEW_ORDER',
-      orderId,
-      restaurantId,
-      customerName,
-    });
-
     const snapshot = await getDatabase()
       .ref(`restaurants/${restaurantId}/fcmToken`)
       .once('value');
@@ -625,11 +617,14 @@ app.post('/send-order-notification', async (req, res) => {
       return res.status(404).json({ error: 'Restaurant FCM token not found' });
     }
 
+    const notificationTitle = 'تم استلام طلب جديد! 🍔';
+    const notificationBody = `الطلب رقم #${orderId || ''} تم وضعه من قبل  ${customerName || 'زبون'}.`;
+
     const message = {
       token: fcmToken,
       notification: {
-        title: 'تم استلام طلب جديد! 🍔',
-        body: `الطلب رقم #${orderId || ''} تم وضعه من قبل  ${customerName || 'زبون'}.`,
+        title: notificationTitle,
+        body: notificationBody,
       },
       data: {
         orderId: orderId || '',
@@ -638,6 +633,16 @@ app.post('/send-order-notification', async (req, res) => {
     };
 
     const response = await getMessaging().send(message);
+
+    // Admin WhatsApp CC for new order
+    await sendAdminOrderAlert({
+      eventType: 'NEW_ORDER',
+      orderId,
+      restaurantId,
+      customerName,
+      notificationTitle,
+      notificationBody,
+    });
 
     res.status(200).json({ success: true, messageId: response });
   } catch (error) {
@@ -783,3 +788,4 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server is running on port ${PORT}`);
   connectToWhatsApp();
 });
+
