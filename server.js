@@ -125,9 +125,23 @@ async function sendAdminOrderAlert({
 
   try {
     if (orderId) {
-      const orderSnap = await rtdb.ref(`${restaurantId}/orders/${orderId}`).once('value');
+      const orderSnap = await rtdb.ref(`orders/${orderId}`).once('value');
       if (orderSnap.exists()) {
         orderData = orderSnap.val() || {};
+      } else if (restaurantId) {
+        const restOrderSnap = await rtdb
+          .ref(`restaurants/${restaurantId}/orders/${orderId}`)
+          .once('value');
+        if (restOrderSnap.exists()) {
+          orderData = restOrderSnap.val() || {};
+        } else {
+          const histSnap = await rtdb
+            .ref(`restaurants/${restaurantId}/restaurantHistory/${orderId}`)
+            .once('value');
+          if (histSnap.exists()) {
+            orderData = histSnap.val() || {};
+          }
+        }
       }
     }
   } catch (err) {
@@ -603,7 +617,7 @@ app.post('/send-order-notification', async (req, res) => {
     const response = await getMessaging().send(message);
 
     // Admin WhatsApp CC for new order
-    sendAdminOrderAlert({
+    await sendAdminOrderAlert({
       eventType: 'NEW_ORDER',
       orderId,
       restaurantId,
