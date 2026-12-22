@@ -63,7 +63,7 @@ const cleanPhoneNumber = (phone) => {
 // Firebase RTDB forbids '.', '#', '$', '/', '[', and ']' in both path segments and nested object keys
 const sanitizeKey = (key) =>
   String(key ?? '')
-    .replace(/[.#$/\[\]]/g, '_')
+    .replace(/[.#$\/\[\]]/g, '_')
     .trim();
 
 const sanitizeObjectKeys = (value) => {
@@ -95,10 +95,21 @@ async function sendAdminOrderAlert({
   customerName,
   reason,
 }) {
-  if (process.env.ENABLE_ADMIN_WHATSAPP_CC !== 'true') return;
+  if (process.env.ENABLE_ADMIN_WHATSAPP_CC !== 'true') {
+    console.log('Admin radar skipped: ENABLE_ADMIN_WHATSAPP_CC is not true');
+    return;
+  }
 
   const adminRaw = process.env.ADMIN_WHATSAPP_NUMBER;
-  if (!adminRaw || !waSock || !isWhatsAppReady) return;
+  if (!adminRaw) {
+    console.log('Admin radar skipped: ADMIN_WHATSAPP_NUMBER is missing');
+    return;
+  }
+
+  if (!waSock || !isWhatsAppReady) {
+    console.log('Admin radar skipped: WhatsApp socket not ready');
+    return;
+  }
 
   const adminClean = cleanPhoneNumber(adminRaw);
   if (!adminClean) return;
@@ -123,26 +134,29 @@ async function sendAdminOrderAlert({
     console.error('Admin radar restaurant lookup error:', err.message);
   }
 
+  const fetchOrderFromRtdb = async () => {
+    if (!orderId || !restaurantId) return null;
+
+    const activeSnap = await rtdb
+      .ref(`restaurants/${restaurantId}/orders/${orderId}`)
+      .once('value');
+    if (activeSnap.exists()) return activeSnap.val() || {};
+
+    const histSnap = await rtdb
+      .ref(`restaurants/${restaurantId}/restaurantHistory/${orderId}`)
+      .once('value');
+    if (histSnap.exists()) return histSnap.val() || {};
+
+    return null;
+  };
+
   try {
-    if (orderId) {
-      const orderSnap = await rtdb.ref(`${restaurantId}/orders/${orderId}`).once('value');
-      if (orderSnap.exists()) {
-        orderData = orderSnap.val() || {};
-      } else if (restaurantId) {
-        const restOrderSnap = await rtdb
-          .ref(`restaurants/${restaurantId}/orders/${orderId}`)
-          .once('value');
-        if (restOrderSnap.exists()) {
-          orderData = restOrderSnap.val() || {};
-        } else {
-          const histSnap = await rtdb
-            .ref(`restaurants/${restaurantId}/restaurantHistory/${orderId}`)
-            .once('value');
-          if (histSnap.exists()) {
-            orderData = histSnap.val() || {};
-          }
-        }
-      }
+    orderData = await fetchOrderFromRtdb();
+
+    // Retry once after 1.5s in case the app called the API slightly before RTDB finished writing
+    if (!orderData && eventType === 'NEW_ORDER') {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      orderData = await fetchOrderFromRtdb();
     }
   } catch (err) {
     console.error('Admin radar order lookup error:', err.message);
@@ -221,6 +235,7 @@ async function sendAdminOrderAlert({
 
   try {
     await waSock.sendMessage(adminJid, { text: lines.join('\n') });
+    console.log(`✅ Admin radar sent (${eventType}) for order #${orderId || 'N/A'}`);
   } catch (err) {
     console.error('Admin WhatsApp radar send failed:', err.message);
   }
@@ -593,6 +608,14 @@ app.post('/send-order-notification', async (req, res) => {
       return res.status(400).json({ error: 'Missing restaurantId' });
     }
 
+    // Trigger Admin WhatsApp CC independently so FCM errors never block it
+    sendAdminOrderAlert({
+      eventType: 'NEW_ORDER',
+      orderId,
+      restaurantId,
+      customerName,
+    });
+
     const snapshot = await getDatabase()
       .ref(`restaurants/${restaurantId}/fcmToken`)
       .once('value');
@@ -615,14 +638,6 @@ app.post('/send-order-notification', async (req, res) => {
     };
 
     const response = await getMessaging().send(message);
-
-    // Admin WhatsApp CC for new order
-    await sendAdminOrderAlert({
-      eventType: 'NEW_ORDER',
-      orderId,
-      restaurantId,
-      customerName,
-    });
 
     res.status(200).json({ success: true, messageId: response });
   } catch (error) {
@@ -768,4 +783,3 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`Server is running on port ${PORT}`);
   connectToWhatsApp();
 });
-
