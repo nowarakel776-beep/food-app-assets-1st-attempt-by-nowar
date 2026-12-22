@@ -85,6 +85,134 @@ const serializeForDb = (val) =>
   sanitizeObjectKeys(JSON.parse(JSON.stringify(val, BufferJSON.replacer)));
 
 // ==========================================
+// --- ADMIN WHATSAPP ORDERS RADAR HELPER ---
+// ==========================================
+async function sendAdminOrderAlert({
+  eventType,
+  orderId,
+  restaurantId,
+  customerId,
+  customerName,
+  reason,
+}) {
+  if (process.env.ENABLE_ADMIN_WHATSAPP_CC !== 'true') return;
+
+  const adminRaw = process.env.ADMIN_WHATSAPP_NUMBER;
+  if (!adminRaw || !waSock || !isWhatsAppReady) return;
+
+  const adminClean = cleanPhoneNumber(adminRaw);
+  if (!adminClean) return;
+
+  const adminJid = `${adminClean}@s.whatsapp.net`;
+  const rtdb = getDatabase();
+
+  let restaurantName = restaurantId || 'غير معروف';
+  let restaurantPhone = '';
+  let orderData = null;
+
+  try {
+    if (restaurantId) {
+      const restSnap = await rtdb.ref(`restaurants/${restaurantId}`).once('value');
+      if (restSnap.exists()) {
+        const restVal = restSnap.val() || {};
+        restaurantName = restVal.name || restVal.title || restaurantId;
+        restaurantPhone = restVal.phone || restVal.phoneNumber || '';
+      }
+    }
+  } catch (err) {
+    console.error('Admin radar restaurant lookup error:', err.message);
+  }
+
+  try {
+    if (orderId) {
+      const orderSnap = await rtdb.ref(`orders/${orderId}`).once('value');
+      if (orderSnap.exists()) {
+        orderData = orderSnap.val() || {};
+      }
+    }
+  } catch (err) {
+    console.error('Admin radar order lookup error:', err.message);
+  }
+
+  if (orderData?.name && restaurantName === (restaurantId || 'غير معروف')) {
+    restaurantName = orderData.name;
+  }
+
+  const resolvedCustomerName =
+    customerName ||
+    orderData?.customerName ||
+    orderData?.userName ||
+    customerId ||
+    'زبون';
+
+  const resolvedCustomerPhone =
+    orderData?.phone || orderData?.customerPhone || orderData?.phoneNumber || '';
+
+  const resolvedAddress =
+    orderData?.deliveryAddress || orderData?.address || orderData?.location || '';
+
+  const resolvedSpecialRequest = orderData?.specialRequest || '';
+  const resolvedStatus = orderData?.status || '';
+  const resolvedTotal = orderData?.totalPrice ?? orderData?.total ?? orderData?.price;
+  const resolvedReason = reason || orderData?.cancelReason || orderData?.reason || 'غير متوفر';
+
+  // RTDB items is a JSON object of text values (with fallback for array/string)
+  let itemsLines = '';
+  const rawItems = orderData?.items;
+  if (rawItems && typeof rawItems === 'object') {
+    const vals = (Array.isArray(rawItems) ? rawItems : Object.values(rawItems))
+      .map((v) => {
+        if (typeof v === 'string') return v.trim();
+        if (v && typeof v === 'object') {
+          return `${v.qty || v.quantity || 1}x ${v.name || v.title || ''}`.trim();
+        }
+        return '';
+      })
+      .filter(Boolean);
+    if (vals.length > 0) {
+      itemsLines = vals.map((line) => `• ${line}`).join('\n');
+    }
+  } else if (typeof rawItems === 'string' && rawItems.trim()) {
+    itemsLines = `• ${rawItems.trim()}`;
+  }
+
+  let header = '📦 *تحديث طلب*';
+  if (eventType === 'NEW_ORDER') {
+    header = `🚨 *طلب جديد #${orderId || ''}*`;
+  } else if (eventType === 'CANCELLED_BY_CUSTOMER') {
+    header = `❌ *إلغاء من الزبون — طلب #${orderId || ''}*`;
+  } else if (eventType === 'CANCELLED_BY_RESTAURANT') {
+    header = `🛑 *إلغاء من المطعم — طلب #${orderId || ''}*`;
+  }
+
+  const lines = [
+    header,
+    '━━━━━━━━━━━━━━',
+    `🏪 المطعم: ${restaurantName}`,
+    ...(restaurantPhone ? [`📞 هاتف المطعم: ${restaurantPhone}`] : []),
+    `👤 الزبون: ${resolvedCustomerName}`,
+    ...(resolvedCustomerPhone ? [`📱 هاتف الزبون: ${resolvedCustomerPhone}`] : []),
+    ...(resolvedAddress ? [`📍 العنوان: ${resolvedAddress}`] : []),
+    ...(orderData?.address && orderData?.deliveryAddress
+      ? [`🗺️ أقرب دلالة: ${orderData.address}`]
+      : []),
+    ...(itemsLines ? ['', '🛒 العناصر:', itemsLines] : []),
+    ...(resolvedSpecialRequest ? [`📝 ملاحظات: ${resolvedSpecialRequest}`] : []),
+    ...(resolvedTotal !== undefined && resolvedTotal !== null
+      ? [`💰 المجموع: ${resolvedTotal}`]
+      : []),
+    ...(resolvedStatus ? [`📌 الحالة: ${resolvedStatus}`] : []),
+    ...(eventType !== 'NEW_ORDER' ? [`📝 السبب: ${resolvedReason}`] : []),
+  ];
+
+  try {
+    await waSock.sendMessage(adminJid, { text: lines.join('\n') });
+  } catch (err) {
+    console.error('Admin WhatsApp radar send failed:', err.message);
+  }
+}
+
+// ==========================================
 // --- FIREBASE AUTH STATE ADAPTER FOR BAILEYS ---
 // ==========================================
 async function useFirebaseAuthState(dbPath = SESSION_DB_PATH) {
@@ -473,6 +601,15 @@ app.post('/send-order-notification', async (req, res) => {
     };
 
     const response = await getMessaging().send(message);
+
+    // Admin WhatsApp CC for new order
+    sendAdminOrderAlert({
+      eventType: 'NEW_ORDER',
+      orderId,
+      restaurantId,
+      customerName,
+    });
+
     res.status(200).json({ success: true, messageId: response });
   } catch (error) {
     console.error('Error sending order notification:', error);
@@ -548,6 +685,15 @@ app.post('/send-customer-notification', async (req, res) => {
     };
 
     const response = await getMessaging().send(message);
+
+    // Admin WhatsApp CC for restaurant-initiated cancellation
+    sendAdminOrderAlert({
+      eventType: 'CANCELLED_BY_RESTAURANT',
+      orderId,
+      customerId,
+      reason,
+    });
+
     res.status(200).json({ success: true, messageId: response });
   } catch (error) {
     console.error('Error sending customer notification:', error);
@@ -586,6 +732,16 @@ app.post('/send-restaurant-cancellation-notification', async (req, res) => {
     };
 
     const response = await getMessaging().send(message);
+
+    // Admin WhatsApp CC for customer-initiated cancellation
+    sendAdminOrderAlert({
+      eventType: 'CANCELLED_BY_CUSTOMER',
+      orderId,
+      restaurantId,
+      customerName,
+      reason,
+    });
+
     res.status(200).json({ success: true, messageId: response });
   } catch (error) {
     console.error('Error sending restaurant cancellation notification:', error);
